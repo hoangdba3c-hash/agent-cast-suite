@@ -1,0 +1,12 @@
+{
+  "name": "agent-cast-monitor",
+  "displayName": "Agent Cast 实时监控",
+  "description": "Real-time Antigravity side-pane and full-page monitor for agent-cast multi-agent runs: live thoughts, tool calls, changed files, stall detection, one-click stop, and synced local Web Dashboard.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "在右侧边栏打开 Agent Cast 实时监控面板",
+    "查看当前正在运行的外部 Agent 实时进度与改动文件",
+    "打开 Agent Cast 网页大屏看板"
+  ]
+}

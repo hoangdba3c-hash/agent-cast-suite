@@ -1,0 +1,820 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps'
+import { z } from 'zod'
+
+const $ = (id) => document.getElementById(id)
+
+const els = {
+  pollDot: $('pollDot'),
+  activePill: $('activePill'),
+  btnOverview: $('btnOverview'),
+  btnCite: $('btnCite'),
+  btnWebUi: $('btnWebUi'),
+  btnRefresh: $('btnRefresh'),
+  runFilters: $('runFilters'),
+  btnClear: $('btnClear'),
+  btnCompactClear: $('btnCompactClear'),
+  runList: $('runList'),
+  runSelect: $('runSelect'),
+  pendingBanner: $('pendingBanner'),
+  emptyState: $('emptyState'),
+  memberChips: $('memberChips'),
+  overviewPane: $('overviewPane'),
+  detailBody: $('detailBody'),
+  heroCard: $('heroCard'),
+  tabBtns: $('tabBtns'),
+  evFilters: $('evFilters'),
+  cntEvents: $('cntEvents'),
+  cntFiles: $('cntFiles'),
+  paneTimeline: $('paneTimeline'),
+  paneFiles: $('paneFiles'),
+  paneOutput: $('paneOutput'),
+  paneLog: $('paneLog'),
+  jumpBottom: $('jumpBottom'),
+  toast: $('toast'),
+}
+
+const state = {
+  capabilities: {},
+  runs: [],
+  members: [],
+  viewMode: 'overview',
+  selectedId: '',
+  manualSelection: false,
+  runFilter: 'all',
+  eventFilter: 'all',
+  tab: 'timeline',
+  showTask: false,
+  confirmCancelId: '',
+  pendingHint: null,
+  knownRunIdsAtHint: new Set(),
+  meta: null,
+  events: [],
+  lastSeq: 0,
+  answer: '',
+  rawLog: '',
+  rawLogPath: '',
+  webUrl: '',
+  pinnedBottom: true,
+  polling: false,
+  pollTimer: null,
+  lastIdleBucket: 0,
+}
+
+let toastTimer = null
+function showToast(msg) {
+  els.toast.textContent = msg
+  els.toast.classList.add('show')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => els.toast.classList.remove('show'), 2600)
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+}
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec || 0))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const r = s % 60
+  return h > 0
+    ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+}
+
+function fmtClock(ts) {
+  if (!ts) return ''
+  return new Date(ts * 1000).toTimeString().slice(0, 8)
+}
+
+function statusMeta(st) {
+  const map = {
+    starting: ['启动中', 'blue', 'live'],
+    running: ['运行中', 'green', 'live'],
+    thinking: ['思考中', 'purple', 'think'],
+    tool: ['调用工具', 'blue', 'tool'],
+    writing: ['正在输出', 'green', 'live'],
+    completed: ['已完成', 'green', ''],
+    warning: ['护栏告警', 'amber', 'warn'],
+    failed: ['失败', 'red', 'err'],
+    cancelled: ['已中止', 'amber', 'warn'],
+    timeout: ['已超时', 'red', 'err'],
+  }
+  return map[st] || [st || '未知', '', '']
+}
+
+function liveElapsed(meta) {
+  if (!meta) return 0
+  if (meta.active && meta.started_at) return Math.max(0, Date.now() / 1000 - meta.started_at)
+  return meta.elapsed_sec || 0
+}
+
+function liveIdle(meta) {
+  if (!meta || !meta.active) return 0
+  const last = meta.last_activity_at || meta.updated_at || meta.started_at
+  return last ? Math.max(0, Date.now() / 1000 - last) : 0
+}
+
+function toFileUri(folder, relPath) {
+  const joined = (folder ? folder.replace(/[\\/]+$/, '') + '/' : '') + String(relPath || '').replace(/^[\\/]+/, '')
+  const norm = joined.replace(/\\/g, '/')
+  const encoded = norm
+    .split('/')
+    .map((seg, idx) => (idx === 0 && /^[A-Za-z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+    .join('/')
+  return /^[A-Za-z]:\//.test(encoded) ? `file:///${encoded}` : `file://${encoded.startsWith('/') ? '' : '/'}${encoded}`
+}
+
+function eventIcon(type, meta) {
+  if (type === 'thought') return '💭'
+  if (type === 'tool_start') return '🔧'
+  if (type === 'tool_update') return '⚙️'
+  if (type === 'tool_end') return meta && meta.ok === false ? '❌' : '✅'
+  if (type === 'permission') return '🔓'
+  if (type === 'plan') return '📋'
+  if (type === 'message') return '💬'
+  if (type === 'files') return '📝'
+  if (type === 'usage') return '📊'
+  if (type === 'stderr') return '🖥️'
+  if (type === 'heartbeat') return '💓'
+  if (type === 'error') return '🚨'
+  if (type === 'done') return '🏁'
+  return '⚡'
+}
+
+function renderPendingBanner() {
+  const h = state.pendingHint
+  if (!h || Date.now() / 1000 - (h.at || 0) > 45) {
+    state.pendingHint = null
+    els.pendingBanner.style.display = 'none'
+    return
+  }
+  const parts = [h.member || '外部 Agent', h.scene ? `(${h.scene})` : ''].filter(Boolean).join(' ')
+  els.pendingBanner.textContent = `⏳ 正在等待 ${parts} 启动并接入实时事件流…`
+  els.pendingBanner.style.display = 'block'
+}
+
+function renderRunList() {
+  const activeCount = state.runs.filter((r) => r.active).length
+  els.activePill.textContent = `${activeCount} 运行中`
+  els.activePill.className = 'badge' + (activeCount > 0 ? ' green' : '')
+  els.pollDot.className = 'dot' + (activeCount > 0 ? ' live' : '')
+
+  const filtered = state.runs.filter((r) => {
+    if (state.runFilter === 'active') return r.active
+    if (state.runFilter === 'error') return ['failed', 'timeout', 'warning', 'cancelled'].includes(r.status)
+    return true
+  })
+
+  if (!state.runs.length) {
+    els.runList.innerHTML = '<div style="padding:14px;text-align:center;color:var(--fg-3)">暂无任务</div>'
+    els.runSelect.innerHTML = '<option value="">暂无任务记录</option>'
+    els.emptyState.style.display = 'block'
+    els.overviewPane.style.display = 'none'
+    els.detailBody.style.display = 'none'
+    els.memberChips.innerHTML = state.members
+      .map((m) => `<span class="badge">${esc(m.short)} (${esc(m.id)})</span>`)
+      .join('')
+    return
+  }
+
+  els.emptyState.style.display = 'none'
+  if (state.viewMode === 'overview') {
+    els.overviewPane.style.display = 'flex'
+    els.detailBody.style.display = 'none'
+    renderOverview()
+  } else {
+    els.overviewPane.style.display = 'none'
+    els.detailBody.style.display = 'flex'
+  }
+  els.btnOverview.className = state.viewMode === 'overview' ? 'btn sm primary' : 'btn sm'
+
+  els.runList.innerHTML =
+    filtered
+      .map((r) => {
+        const [label, color, dotCls] = statusMeta(r.status)
+        const sel = state.viewMode === 'detail' && r.run_id === state.selectedId ? ' selected' : ''
+        const caller = r.caller_label || r.caller || '主助手'
+        return `<button class="run-card${sel}" data-id="${esc(r.run_id)}">
+          <div class="rc-top">
+            <div class="rc-who"><span class="dot ${dotCls}"></span><span>${esc(caller)} → ${esc(r.short || r.member)}</span></div>
+            <span class="rc-dur" data-timer="${esc(r.run_id)}">${fmtDur(liveElapsed(r))}</span>
+          </div>
+          <div class="rc-phase">${esc(r.scene_name || r.scene)} · ${esc(r.phase || label)}</div>
+          <div class="rc-meta">
+            <span class="badge ${color}">${esc(label)}</span>
+            <span>${r.tool_count || 0} 工具</span>
+            ${(r.changed_files && r.changed_files.length) ? `<span>${r.changed_files.length} 文件</span>` : ''}
+            <span>${fmtClock(r.started_at)}</span>
+          </div>
+        </button>`
+      })
+      .join('') || '<div style="padding:14px;text-align:center;color:var(--fg-3)">无匹配任务</div>'
+
+  els.runList.querySelectorAll('.run-card').forEach((btn) => {
+    btn.onclick = () => selectRun(btn.dataset.id, true)
+  })
+
+  els.runSelect.innerHTML = state.runs
+    .map((r) => {
+      const [label] = statusMeta(r.status)
+      const prefix = r.active ? '● ' : '· '
+      const caller = r.caller_label || r.caller || '主助手'
+      const sel = r.run_id === state.selectedId ? ' selected' : ''
+      return `<option value="${esc(r.run_id)}"${sel}>${prefix}${esc(caller)} → ${esc(r.short || r.member)} · ${esc(r.scene_name || r.scene)} [${esc(label)}] (${fmtDur(liveElapsed(r))})</option>`
+    })
+    .join('')
+}
+
+function renderOverview() {
+  const runs = state.runs || []
+  const activeRuns = runs.filter((r) => r.active)
+  const membersUsed = new Set(runs.map((r) => r.short || r.member))
+  const totalTools = runs.reduce((a, r) => a + (r.tool_count || 0), 0)
+  const byFolder = new Map()
+  for (const r of runs) {
+    const k = r.folder || '(未知目录)'
+    if (!byFolder.has(k)) byFolder.set(k, [])
+    byFolder.get(k).push(r)
+  }
+
+  const activeHtml = activeRuns.length
+    ? activeRuns
+        .map((r) => {
+          const [stLabel, stColor, dotCls] = statusMeta(r.status)
+          const caller = r.caller_label || r.caller || '主助手'
+          return `<div class="ov-card active">
+            <div class="rc-top">
+              <div class="rc-who"><span class="dot ${dotCls}"></span><span>${esc(caller)} → ${esc(r.short || r.member)}</span><span class="badge ${stColor}">${esc(stLabel)}</span></div>
+              <span class="rc-dur" data-timer="${esc(r.run_id)}">${fmtDur(liveElapsed(r))}</span>
+            </div>
+            <div class="rc-phase">${esc(r.scene_name || r.scene)} · ${esc(r.phase || '')}</div>
+            <div class="rc-top">
+              <span style="font-size:11px;color:var(--fg-3)">🔧 ${r.tool_count || 0} · 📄 ${(r.changed_files || []).length}</span>
+              <div style="display:flex;gap:5px">
+                <button class="btn xs primary" data-open="${esc(r.run_id)}">看过程</button>
+                <button class="btn xs danger" data-stop="${esc(r.run_id)}">停止</button>
+              </div>
+            </div>
+          </div>`
+        })
+        .join('')
+    : '<div class="ov-card" style="color:var(--fg-3);text-align:center">当前无并行运行中的 Agent</div>'
+
+  const groupsHtml = Array.from(byFolder.entries())
+    .map(([folder, list]) => {
+      const fname = (list[0] && list[0].folder_name) || folder
+      const rows = list
+        .map((r) => {
+          const [stLabel, stColor, dotCls] = statusMeta(r.status)
+          const caller = r.caller_label || r.caller || '主助手'
+          return `<button class="ov-grow" data-open="${esc(r.run_id)}">
+            <div class="rc-top">
+              <div class="rc-who"><span class="dot ${dotCls}"></span><span>${esc(caller)} → ${esc(r.short || r.member)}</span><span class="badge ${stColor}">${esc(stLabel)}</span></div>
+              <span class="rc-dur" data-timer="${esc(r.run_id)}">${fmtDur(liveElapsed(r))}</span>
+            </div>
+            <div class="rc-phase">${esc(r.scene_name || r.scene)} · ${esc(r.phase || '')}</div>
+          </button>`
+        })
+        .join('')
+      return `<div class="ov-group"><div class="ov-ghead"><span>📁 ${esc(fname)}</span><span style="color:var(--fg-3);font-weight:500">${list.length} 次协作</span></div>${rows}</div>`
+    })
+    .join('')
+
+  els.overviewPane.innerHTML = `
+    <div class="ov-stats">
+      <div class="ov-stat"><span class="lbl">运行中</span><span class="val" style="color:var(--ok)">${activeRuns.length}</span></div>
+      <div class="ov-stat"><span class="lbl">总协作</span><span class="val">${runs.length}</span></div>
+      <div class="ov-stat"><span class="lbl">参与模型</span><span class="val">${membersUsed.size}</span></div>
+      <div class="ov-stat"><span class="lbl">工具调用</span><span class="val">${totalTools}</span></div>
+    </div>
+    <div style="font-size:11.5px;font-weight:700;color:var(--fg-2)">⚡ 正在协作中的 Agent</div>
+    ${activeHtml}
+    <div style="font-size:11.5px;font-weight:700;color:var(--fg-2);margin-top:4px">🗂️ 按项目目录汇总</div>
+    ${groupsHtml}
+  `
+
+  els.overviewPane.querySelectorAll('[data-open]').forEach((btn) => {
+    btn.onclick = () => selectRun(btn.dataset.open, true)
+  })
+  els.overviewPane.querySelectorAll('[data-stop]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation()
+      const res = await callServer('cast_app_cancel_run', { run_id: btn.dataset.stop })
+      showToast(res?.ok ? '已发送停止指令' : res?.error || '停止失败')
+      pollOnce(true)
+    }
+  })
+}
+
+function renderHero() {
+  const m = state.meta
+  if (!m) return
+  const [stLabel, stColor, dotCls] = statusMeta(m.status)
+  const elapsed = liveElapsed(m)
+  const idle = liveIdle(m)
+  const idleWarn = m.active && idle >= 120
+  const idleMild = m.active && idle >= 45 && idle < 120
+  state.lastIdleBucket = idleWarn ? 2 : idleMild ? 1 : 0
+
+  const usage = m.usage || {}
+  const tokParts = []
+  if (usage.input_tokens) tokParts.push(`入 ${usage.input_tokens.toLocaleString()}`)
+  if (usage.cached_input_tokens) tokParts.push(`缓 ${usage.cached_input_tokens.toLocaleString()}`)
+  if (usage.output_tokens) tokParts.push(`出 ${usage.output_tokens.toLocaleString()}`)
+  if (usage.cost_usd != null) tokParts.push(`$${Number(usage.cost_usd).toFixed(4)}`)
+
+  const cancelControls = m.active
+    ? state.confirmCancelId === m.run_id
+      ? `<button class="btn xs danger" id="btnConfirmCancel">确认停止</button><button class="btn xs" id="btnAbortCancel">取消</button>`
+      : `<button class="btn xs danger" id="btnCancel">🛑 停止</button>`
+    : `<button class="btn xs" id="btnDelete">删除</button>`
+
+  const planHtml =
+    m.plan && m.plan.length
+      ? `<div class="plan-box"><div style="font-size:11px;font-weight:700;color:var(--fg-2)">执行计划</div>${m.plan
+          .map((p) => {
+            const icon = p.status === 'completed' || p.status === 'done' ? '✅' : p.status === 'in_progress' ? '🔄' : '⬜'
+            return `<div>${icon} ${esc(p.content)}</div>`
+          })
+          .join('')}</div>`
+      : ''
+
+  els.heroCard.innerHTML = `
+    <div class="hero-top">
+      <div class="hero-title">
+        <span class="dot ${dotCls}"></span>
+        <h2>${esc(m.caller_label || m.caller || '主助手')} → ${esc(m.short || m.member)} · ${esc(m.scene_name || m.scene)}</h2>
+        <span class="badge ${stColor}">${esc(stLabel)}</span>
+        <span class="badge">${m.write ? '可写' : '只读'}</span>
+        ${m.model ? `<span class="badge">${esc(m.model)}</span>` : ''}
+      </div>
+      <div class="hero-acts">
+        <button class="btn xs" id="btnToggleTask">${state.showTask ? '隐任务' : '任务'}</button>
+        ${cancelControls}
+      </div>
+    </div>
+    <div class="hero-phase">${esc(m.phase || '')}</div>
+    <div class="hero-path">${esc(m.folder || '')}${m.session ? ` ｜ ${esc(m.session)}` : ''}</div>
+    <div class="kpi-row">
+      <div class="kpi">用时 <b id="heroElapsed">${fmtDur(elapsed)}</b></div>
+      ${m.active ? `<div class="kpi${idleWarn ? ' err' : idleMild ? ' warn' : ''}">活动 <b id="heroIdle">${fmtDur(idle)}前</b></div>` : ''}
+      <div class="kpi">工具 <b>${m.tool_count || 0}</b></div>
+      <div class="kpi">文件 <b>${(m.changed_files || []).length}</b></div>
+      ${tokParts.length ? `<div class="kpi">用量 <b>${esc(tokParts.join(' · '))}</b></div>` : ''}
+    </div>
+    ${idleWarn ? `<div class="banner warn">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待响应或已卡住。可切到「日志」查看或点击「停止」。</div>` : ''}
+    ${m.error ? `<div class="banner err">错误：${esc(m.error)}</div>` : ''}
+    ${(m.problems && m.problems.length) ? `<div class="banner warn">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}
+    ${state.showTask && m.task_preview ? `<div class="task-preview">${esc(m.task_preview)}</div>` : ''}
+    ${planHtml}
+  `
+
+  els.cntEvents.textContent = String(state.events.length)
+  els.cntFiles.textContent = String((m.changed_files || []).length)
+
+  $('btnToggleTask').onclick = () => {
+    state.showTask = !state.showTask
+    renderHero()
+  }
+  if ($('btnCancel')) {
+    $('btnCancel').onclick = () => {
+      state.confirmCancelId = m.run_id
+      renderHero()
+    }
+  }
+  if ($('btnAbortCancel')) {
+    $('btnAbortCancel').onclick = () => {
+      state.confirmCancelId = ''
+      renderHero()
+    }
+  }
+  if ($('btnConfirmCancel')) {
+    $('btnConfirmCancel').onclick = async () => {
+      state.confirmCancelId = ''
+      const res = await callServer('cast_app_cancel_run', { run_id: m.run_id })
+      showToast(res?.ok ? '已发送停止指令' : res?.error || '停止失败')
+      pollOnce(true)
+    }
+  }
+  if ($('btnDelete')) {
+    $('btnDelete').onclick = async () => {
+      const res = await callServer('cast_app_delete_run', { run_id: m.run_id })
+      if (res?.ok) {
+        state.selectedId = ''
+        state.meta = null
+        state.events = []
+        state.lastSeq = 0
+        showToast('已删除该条记录')
+        pollOnce(true)
+      } else {
+        showToast(res?.error || '删除失败')
+      }
+    }
+  }
+}
+
+function eventMatchesFilter(ev) {
+  if (state.eventFilter === 'all') return true
+  if (state.eventFilter === 'tool') return ['tool_start', 'tool_update', 'tool_end', 'permission'].includes(ev.type)
+  if (state.eventFilter === 'thought') return ev.type === 'thought'
+  if (state.eventFilter === 'message') return ev.type === 'message' || ev.type === 'done'
+  return true
+}
+
+function renderTimeline() {
+  const list = state.events.filter(eventMatchesFilter)
+  if (!list.length) {
+    els.paneTimeline.innerHTML = '<div style="padding:18px;text-align:center;color:var(--fg-3)">等待实时事件…</div>'
+    return
+  }
+  els.paneTimeline.innerHTML = list
+    .map((ev) => {
+      const isErr = ev.type === 'error' || (ev.type === 'tool_end' && ev.meta && ev.meta.ok === false)
+      const mono = ['tool_start', 'tool_update', 'tool_end', 'stderr'].includes(ev.type)
+      const clamp = !mono && ev.detail && ev.detail.length > 220 ? ' clamped' : ''
+      const body = ev.detail
+        ? `<pre class="ev-body${mono ? ' mono' : ''}${clamp}">${esc(ev.detail)}</pre>`
+        : ''
+      return `<div class="ev type-${esc(ev.type)}${isErr ? ' is-err' : ''}">
+        <div class="ev-head">
+          <div class="ev-title"><span>${eventIcon(ev.type, ev.meta)}</span><span>${esc(ev.title || ev.type)}</span></div>
+          <span class="ev-time">#${ev.seq} · ${fmtClock(ev.ts)}</span>
+        </div>
+        ${body}
+      </div>`
+    })
+    .join('')
+
+  els.paneTimeline.querySelectorAll('.ev-body.clamped').forEach((el) => {
+    el.onclick = () => el.classList.toggle('clamped')
+  })
+
+  if (state.pinnedBottom) {
+    els.paneTimeline.scrollTop = els.paneTimeline.scrollHeight
+  }
+}
+
+function renderFiles() {
+  const m = state.meta
+  const files = (m && m.changed_files) || []
+  const warn =
+    m && !m.write && files.length
+      ? `<div class="banner err">⚠ 警告：当前是只读场景「${esc(m.scene_name)}」，但检测到目录中有文件变动！</div>`
+      : ''
+  if (!files.length) {
+    els.paneFiles.innerHTML = warn + '<div style="padding:18px;text-align:center;color:var(--fg-3)">暂未检测到目录文件变动</div>'
+    return
+  }
+  els.paneFiles.innerHTML =
+    warn +
+    files
+      .map(
+        (f) =>
+          `<button class="file-item" data-file="${esc(f)}" title="点击在 Antigravity 中打开文件"><span>📄 ${esc(f)}</span><span style="color:var(--fg-3)">打开 ↗</span></button>`,
+      )
+      .join('')
+
+  els.paneFiles.querySelectorAll('.file-item').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!m || !m.folder) return
+      const uri = toFileUri(m.folder, btn.dataset.file)
+      try {
+        const res = await app.request(
+          { method: 'com.google.antigravity/toggle-aux-pane', params: { tabType: 'fileView', uri } },
+          z.object({ isError: z.boolean().optional() }).passthrough(),
+        )
+        if (res?.isError) showToast('当前视图不支持直接打开文件')
+      } catch {
+        showToast('无法在此视图打开文件：' + btn.dataset.file)
+      }
+    }
+  })
+}
+
+function renderOutput() {
+  const text = state.answer || (state.meta && state.meta.answer_preview) || ''
+  if (!text) {
+    els.paneOutput.innerHTML = '<div style="padding:18px;text-align:center;color:var(--fg-3)">任务完成后将在此显示回复内容</div>'
+    return
+  }
+  els.paneOutput.innerHTML = `<div style="display:flex;justify-content:flex-end"><button class="btn xs" id="btnCopyAns">复制回复</button></div><div class="answer-card">${esc(text)}</div>`
+  $('btnCopyAns').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      showToast('已复制回复内容')
+    } catch {
+      showToast('剪贴板不可用')
+    }
+  }
+}
+
+async function loadRawLog() {
+  if (!state.selectedId) return
+  els.paneLog.innerHTML = '<div style="color:var(--fg-3)">正在加载原始日志…</div>'
+  const res = await callServer('cast_app_get_log', { run_id: state.selectedId })
+  state.rawLog = res?.text || res?.error || '（暂无日志输出）'
+  state.rawLogPath = res?.log_path || ''
+  els.paneLog.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+      <span class="hero-path">${esc(state.rawLogPath)}</span>
+      <button class="btn xs" id="btnReloadLog">刷新</button>
+    </div>
+    <div class="log-card">${esc(state.rawLog)}</div>`
+  $('btnReloadLog').onclick = loadRawLog
+}
+
+function switchTab(tab) {
+  state.tab = tab
+  els.tabBtns.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab))
+  els.evFilters.style.display = tab === 'timeline' ? 'flex' : 'none'
+  els.paneTimeline.style.display = tab === 'timeline' ? 'flex' : 'none'
+  els.paneFiles.style.display = tab === 'files' ? 'flex' : 'none'
+  els.paneOutput.style.display = tab === 'output' ? 'flex' : 'none'
+  els.paneLog.style.display = tab === 'log' ? 'flex' : 'none'
+  if (tab === 'files') renderFiles()
+  if (tab === 'output') renderOutput()
+  if (tab === 'log') loadRawLog()
+}
+
+function selectRun(runId, isManual = false) {
+  if (!runId) return
+  const changed = runId !== state.selectedId || !state.meta
+  state.viewMode = 'detail'
+  state.selectedId = runId
+  state.manualSelection = isManual
+  if (changed) {
+    state.meta = null
+    state.events = []
+    state.lastSeq = 0
+    state.answer = ''
+    state.confirmCancelId = ''
+    state.pinnedBottom = true
+  }
+  renderRunList()
+  if (changed) pollOnce(true)
+}
+
+function applyPayload(data, resetEvents = false) {
+  if (!data || typeof data !== 'object') return
+  if (Array.isArray(data.runs)) state.runs = data.runs
+  if (Array.isArray(data.members)) state.members = data.members
+  if (data.web_url) state.webUrl = data.web_url
+  if (data.pending_hint) {
+    state.pendingHint = data.pending_hint
+    state.knownRunIdsAtHint = new Set(state.runs.map((r) => r.run_id))
+  }
+
+  // Auto-lock onto brand-new active run when waiting for one or current selection is finished
+  if (state.pendingHint && state.runs.length) {
+    const brandNew = state.runs.find((r) => r.active && !state.knownRunIdsAtHint.has(r.run_id))
+    if (brandNew) {
+      state.pendingHint = null
+      state.manualSelection = false
+      selectRun(brandNew.run_id, false)
+      renderPendingBanner()
+      return
+    }
+  } else if (!state.manualSelection && state.runs.length) {
+    const newestActive = state.runs.find((r) => r.active)
+    if (newestActive && newestActive.run_id !== state.selectedId && (!state.meta || !state.meta.active)) {
+      selectRun(newestActive.run_id, false)
+      return
+    }
+  }
+
+  if (!state.selectedId && state.runs.length) {
+    state.selectedId = state.runs[0].run_id
+  }
+
+  if (data.selected && data.selected.meta) {
+    const sel = data.selected
+    if (sel.meta.run_id === state.selectedId || !state.selectedId) {
+      state.selectedId = sel.meta.run_id
+      state.meta = sel.meta
+      if (resetEvents) {
+        state.events = sel.events || []
+        state.lastSeq = Number(sel.last_seq || 0)
+      } else if (Array.isArray(sel.events) && sel.events.length) {
+        for (const ev of sel.events) {
+          if (ev.seq > state.lastSeq) {
+            state.events.push(ev)
+            state.lastSeq = ev.seq
+          }
+        }
+      }
+      if (sel.answer) state.answer = sel.answer
+    }
+  }
+
+  renderPendingBanner()
+  renderRunList()
+  if (state.meta) {
+    renderHero()
+    renderTimeline()
+    if (state.tab === 'files') renderFiles()
+    if (state.tab === 'output') renderOutput()
+  }
+}
+
+async function callServer(name, args = {}) {
+  try {
+    const res = await app.callServerTool({ name, arguments: args })
+    return res?.structuredContent || null
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) }
+  }
+}
+
+async function pollOnce(resetEvents = false) {
+  if (state.polling) return
+  state.polling = true
+  try {
+    const data = await callServer('cast_app_poll', {
+      run_id: state.selectedId || undefined,
+      after_seq: resetEvents ? 0 : state.lastSeq,
+      limit: 50,
+      include_answer: state.tab === 'output' || !state.meta?.active,
+    })
+    if (data?.ok) applyPayload(data, resetEvents)
+  } finally {
+    state.polling = false
+    scheduleNextPoll()
+  }
+}
+
+function scheduleNextPoll() {
+  clearTimeout(state.pollTimer)
+  if (document.hidden) return
+  const hasActive = Boolean(state.pendingHint) || state.runs.some((r) => r.active)
+  const delay = hasActive ? 850 : 3000
+  state.pollTimer = setTimeout(() => pollOnce(false), delay)
+}
+
+// MCP App lifecycle
+const app = new App({ name: 'Agent Cast Monitor', version: '1.0.0' }, {})
+
+function applyHostCtx(ctx) {
+  if (!ctx) return
+  if (ctx.theme) applyDocumentTheme(ctx.theme)
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables)
+}
+
+app.ontoolinput = ({ arguments: args }) => {
+  if (args && (args.member || args.scene || args.folder)) {
+    state.pendingHint = { member: args.member || '', scene: args.scene || '', folder: args.folder || '', at: Date.now() / 1000 }
+    renderPendingBanner()
+  }
+  if (args && args.run_id) {
+    state.selectedId = args.run_id
+    state.manualSelection = true
+  }
+}
+
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    applyPayload(result.structuredContent, true)
+  }
+  scheduleNextPoll()
+}
+
+app.onhostcontextchanged = (ctx) => applyHostCtx(ctx)
+
+// Wire UI events
+els.runFilters.querySelectorAll('.chip').forEach((btn) => {
+  btn.onclick = () => {
+    state.runFilter = btn.dataset.rf
+    els.runFilters.querySelectorAll('.chip').forEach((x) => x.classList.toggle('active', x === btn))
+    renderRunList()
+  }
+})
+
+els.evFilters.querySelectorAll('.chip').forEach((btn) => {
+  btn.onclick = () => {
+    state.eventFilter = btn.dataset.ef
+    els.evFilters.querySelectorAll('.chip').forEach((x) => x.classList.toggle('active', x === btn))
+    renderTimeline()
+  }
+})
+
+els.tabBtns.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.onclick = () => switchTab(btn.dataset.tab)
+})
+
+els.runSelect.onchange = (e) => selectRun(e.target.value, true)
+els.btnOverview.onclick = () => {
+  state.viewMode = 'overview'
+  renderRunList()
+}
+els.btnRefresh.onclick = () => pollOnce(false)
+
+async function clearFinished() {
+  const res = await callServer('cast_app_clear_finished', {})
+  showToast(res?.ok ? `已清理 ${res.removed || 0} 条已结束记录` : res?.error || '清理失败')
+  pollOnce(true)
+}
+els.btnClear.onclick = clearFinished
+els.btnCompactClear.onclick = clearFinished
+
+els.btnWebUi.onclick = async () => {
+  const canOpenLink = Boolean(state.capabilities?.openLinks)
+  const res = await callServer('cast_app_open_web_ui', {
+    run_id: state.selectedId || '',
+    open_browser: !canOpenLink,
+  })
+  if (!res?.ok || !res.run_url) {
+    showToast(res?.error || '无法启动本地网页看板')
+    return
+  }
+  state.webUrl = res.url
+  if (canOpenLink) {
+    try {
+      await app.openLink({ url: res.run_url })
+      showToast('已在浏览器打开大屏看板')
+      return
+    } catch {
+      await callServer('cast_app_open_web_ui', { run_id: state.selectedId || '', open_browser: true })
+    }
+  }
+  showToast(`已打开网页看板：${res.run_url}`)
+}
+
+els.btnCite.onclick = async () => {
+  const m = state.meta
+  if (!m || !state.capabilities?.updateModelContext) return
+  const [stLabel] = statusMeta(m.status)
+  const lines = [
+    `Agent Cast 任务状态：${m.short || m.member}（${m.scene_name || m.scene}）`,
+    `状态：${stLabel}｜已用时：${fmtDur(liveElapsed(m))}｜当前阶段：${m.phase || ''}`,
+    `目录：${m.folder || ''}`,
+  ]
+  if (m.changed_files && m.changed_files.length) {
+    lines.push(`改动文件（${m.changed_files.length}）：${m.changed_files.slice(0, 20).join('、')}`)
+  }
+  if (m.error) lines.push(`错误：${m.error}`)
+  if (m.problems && m.problems.length) lines.push(`护栏提醒：${m.problems.join('；')}`)
+  try {
+    await app.updateModelContext({
+      content: [
+        {
+          type: 'text',
+          text: lines.join('\n'),
+          _meta: { 'com.google.antigravity/ui': { label: `Agent Cast: ${m.short || m.member} (${stLabel})` } },
+        },
+      ],
+    })
+    showToast('已引用到下一条对话消息')
+  } catch {
+    showToast('当前视图不支持引用到对话')
+  }
+}
+
+els.paneTimeline.onscroll = () => {
+  const p = els.paneTimeline
+  const near = p.scrollHeight - p.scrollTop - p.clientHeight < 42
+  state.pinnedBottom = near
+  els.jumpBottom.classList.toggle('show', !near && state.tab === 'timeline')
+}
+
+els.jumpBottom.onclick = () => {
+  state.pinnedBottom = true
+  els.paneTimeline.scrollTop = els.paneTimeline.scrollHeight
+  els.jumpBottom.classList.remove('show')
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pollOnce(false)
+})
+
+setInterval(() => {
+  if (state.meta && state.meta.active) {
+    const el = $('heroElapsed')
+    if (el) el.textContent = fmtDur(liveElapsed(state.meta))
+    const idle = liveIdle(state.meta)
+    const idleEl = $('heroIdle')
+    if (idleEl) idleEl.textContent = fmtDur(idle) + '前'
+    const bucket = idle >= 120 ? 2 : idle >= 45 ? 1 : 0
+    if (bucket !== state.lastIdleBucket) renderHero()
+  }
+  for (const r of state.runs) {
+    if (!r.active) continue
+    const node = document.querySelector(`[data-timer="${CSS.escape(r.run_id)}"]`)
+    if (node) node.textContent = fmtDur(liveElapsed(r))
+  }
+}, 1000)
+
+;(async () => {
+  await app.connect()
+  applyHostCtx(app.getHostContext())
+  state.capabilities = app.getHostCapabilities() || {}
+  if (state.capabilities.updateModelContext) {
+    els.btnCite.style.display = 'inline-flex'
+  }
+  pollOnce(true)
+})().catch((err) => {
+  showToast('初始化失败：' + (err?.message || String(err)))
+})

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agent_cast_monitor": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/mcp-server.mjs"],
+      "tools": {
+        "monitor_agent_cast": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

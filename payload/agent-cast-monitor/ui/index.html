@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Cast 实时监控</title>
+<style>/*__STYLE__*/</style>
+</head>
+<body>
+<div class="shell" id="shell">
+  <header class="topbar">
+    <div class="top-left">
+      <span class="dot" id="pollDot"></span>
+      <span class="top-title">Agent Cast</span>
+      <span class="badge" id="activePill">0 运行中</span>
+    </div>
+    <div class="top-actions">
+      <button class="btn sm" id="btnOverview" title="查看所有并行与历史协作总览">📊 总览</button>
+      <button class="btn sm" id="btnCite" style="display:none" title="将当前运行摘要作为上下文附加到对话">📎 引用</button>
+      <button class="btn sm primary" id="btnWebUi" title="在浏览器打开完整网页大屏看板">🌐 网页看板</button>
+      <button class="btn sm" id="btnRefresh" title="立即刷新">↻</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="run-rail" id="runRail">
+      <div class="rail-head">
+        <div class="filter-chips" id="runFilters">
+          <button class="chip active" data-rf="all">全部</button>
+          <button class="chip" data-rf="active">运行中</button>
+          <button class="chip" data-rf="error">异常</button>
+        </div>
+        <button class="btn xs" id="btnClear" title="清空已结束的历史记录">清空</button>
+      </div>
+      <div class="run-list" id="runList"></div>
+    </aside>
+
+    <section class="detail-col">
+      <div class="compact-switcher" id="compactSwitcher">
+        <select id="runSelect" aria-label="切换任务"></select>
+        <button class="btn xs" id="btnCompactClear" title="清空已结束">清空</button>
+      </div>
+
+      <div class="pending-banner" id="pendingBanner" style="display:none"></div>
+
+      <div class="empty-card" id="emptyState">
+        <div class="empty-icon">📡</div>
+        <h3>等待 Agent Cast 任务</h3>
+        <p>当主助手调用 <code>agent-cast</code> 派发 Codex、Claude、Gemini 或 DeepSeek Harness 等外部 Agent 时，这里会自动实时呈现思考过程、工具调用、目录改动与耗时。</p>
+        <div class="member-chips" id="memberChips"></div>
+      </div>
+
+      <div class="scroll-pane" id="overviewPane" style="display:none"></div>
+
+      <div class="detail-body" id="detailBody" style="display:none">
+        <div class="hero" id="heroCard"></div>
+
+        <div class="tabbar">
+          <div class="tab-btns" id="tabBtns">
+            <button class="tab-btn active" data-tab="timeline">过程 <span class="badge" id="cntEvents">0</span></button>
+            <button class="tab-btn" data-tab="files">文件 <span class="badge" id="cntFiles">0</span></button>
+            <button class="tab-btn" data-tab="output">回复</button>
+            <button class="tab-btn" data-tab="log">日志</button>
+          </div>
+          <div class="ev-filters" id="evFilters">
+            <button class="chip active" data-ef="all">全部</button>
+            <button class="chip" data-ef="tool">工具</button>
+            <button class="chip" data-ef="thought">思考</button>
+            <button class="chip" data-ef="message">输出</button>
+          </div>
+        </div>
+
+        <div class="pane-wrap">
+          <div class="scroll-pane" id="paneTimeline"></div>
+          <div class="scroll-pane" id="paneFiles" style="display:none"></div>
+          <div class="scroll-pane" id="paneOutput" style="display:none"></div>
+          <div class="scroll-pane" id="paneLog" style="display:none"></div>
+          <button class="jump-btn" id="jumpBottom">↓ 最新</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script>/*__SCRIPT__*/</script>
+</body>
+</html>
