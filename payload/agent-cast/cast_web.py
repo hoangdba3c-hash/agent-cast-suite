@@ -54,6 +54,7 @@ def _read_config_members(config_file: str) -> list[dict[str, Any]]:
         tested = raw.get("tested") or {}
         cache = cast_monitor.load_models_cache(config_file)
         codex_def_m, codex_def_e = cast_monitor.read_codex_default_model()
+        codex_items, codex_efforts = cast_monitor.read_codex_models_catalog()
         out: list[dict[str, Any]] = []
         for name, m in members.items():
             if not isinstance(m, dict):
@@ -63,6 +64,10 @@ def _read_config_members(config_file: str) -> list[dict[str, Any]]:
             kind = str(m.get("kind") or "")
             det_m = str(c.get("current_model") or (codex_def_m if kind == "codex" else "") or "")
             det_e = str(c.get("current_effort") or (codex_def_e if kind == "codex" else "") or "")
+            model_items = c.get("model_items") or [{"id": str(x), "label": cast_monitor.format_model_label(str(x))} for x in (c.get("models") or [])]
+            if not model_items and kind == "codex" and codex_items:
+                model_items = codex_items
+            efforts = c.get("efforts") or (codex_efforts if (kind == "codex" and codex_efforts) else ["low", "medium", "high", "xhigh"])
             out.append(
                 {
                     "id": name,
@@ -73,8 +78,9 @@ def _read_config_members(config_file: str) -> list[dict[str, Any]]:
                     "effort": m.get("effort") or "",
                     "detected_model": det_m,
                     "detected_effort": det_e,
-                    "cached_models": c.get("models") or [],
-                    "cached_efforts": c.get("efforts") or ["low", "medium", "high", "xhigh"],
+                    "cached_models": [it["id"] for it in model_items],
+                    "cached_model_items": model_items,
+                    "cached_efforts": efforts,
                     "cache_updated_at": c.get("updated_at"),
                     "answers": t.get("answers"),
                     "writes": t.get("writes"),
@@ -1142,7 +1148,47 @@ button { font: inherit; color: inherit; cursor: pointer; background: none; borde
   background: var(--bg-3); color: var(--text-2); font-size: 11.5px;
 }
 .eff-btn.active { background: var(--purple-soft); border-color: var(--purple); color: var(--purple); font-weight: 700; }
-.model-chips { display: flex; gap: 5px; flex-wrap: wrap; }
+.model-chips { display: flex; gap: 5px; flex-wrap: wrap; max-height: 180px; overflow-y: auto; padding: 2px 0; }
+.md { font-size: 13px; line-height: 1.68; color: var(--text); word-break: break-word; }
+.md p { margin: 0 0 8px; }
+.md p:last-child { margin-bottom: 0; }
+.md h1, .md h2, .md h3, .md h4 { margin: 12px 0 6px; font-weight: 700; color: var(--text); line-height: 1.35; }
+.md h1 { font-size: 16px; }
+.md h2 { font-size: 15px; }
+.md h3 { font-size: 14px; }
+.md h4 { font-size: 13px; color: var(--text-2); }
+.md ul, .md ol { margin: 4px 0 8px; padding-left: 20px; }
+.md li { margin: 2px 0; }
+.md code {
+  font-family: var(--mono); font-size: 11.8px; padding: 1px 5px; border-radius: 5px;
+  background: var(--bg-3); border: 1px solid var(--border); color: var(--accent);
+}
+.md pre.md-code {
+  margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: #0a0e17; color: #e2e8f0;
+  border: 1px solid var(--border); font-family: var(--mono); font-size: 11.8px; overflow-x: auto; line-height: 1.5;
+}
+.md pre.md-code code { background: none; border: none; padding: 0; color: inherit; }
+.md blockquote {
+  margin: 6px 0; padding: 5px 10px; border-left: 3px solid var(--accent);
+  background: var(--bg-3); border-radius: 0 6px 6px 0; color: var(--text-2);
+}
+.md hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
+.md table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12px; }
+.md th, .md td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; }
+.md th { background: var(--bg-3); font-weight: 600; }
+.md a { color: var(--accent); text-decoration: none; }
+.md a:hover { text-decoration: underline; }
+.md .file-pill {
+  display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 5px;
+  background: var(--accent-soft); color: var(--accent); font-family: var(--mono); font-size: 11.5px;
+}
+.md.compact { font-size: 12.2px; line-height: 1.56; color: var(--text-2); }
+.md.clamped { max-height: 92px; overflow: hidden; position: relative; cursor: pointer; }
+.md.clamped::after {
+  content: '点击展开全文 ▾'; position: absolute; left: 0; right: 0; bottom: 0; height: 28px;
+  background: linear-gradient(transparent, var(--bg-2) 75%);
+  display: flex; align-items: flex-end; justify-content: center; font-size: 11px; color: var(--accent); font-weight: 600;
+}
 </style>
 </head>
 <body>
@@ -1233,7 +1279,9 @@ const state = {
   modelSceneSel: {},
   modelDraft: {},
   effortDraft: {},
+  modelSearch: {},
   probingMember: '',
+  probingAll: false,
   viewMode: params.get('run') ? 'detail' : 'overview',
   selectedId: params.get('run') || '',
   runFilter: 'all',
@@ -1268,6 +1316,153 @@ $('btnTheme').onclick = () => {
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtModelLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '默认模型';
+  if (s.startsWith('[') && s.endsWith(']')) {
+    try {
+      const arr = JSON.parse(s);
+      if (Array.isArray(arr) && arr.length >= 2) return `${arr[1]} (${arr[0]})`;
+    } catch (e) {}
+  }
+  return s;
+}
+
+function unwrapLegacyAnswer(text) {
+  const s = String(text || '').trim();
+  if (s.startsWith("{'conversation_id':") && s.includes("'response':")) {
+    const m = s.match(/'response':\s*'([\s\S]*?)',\s*'(?:duration_seconds|num_turns|usage|status)'/);
+    if (m) return m[1].replace(/\\n/g, '\n').replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+  }
+  return s;
+}
+
+function formatToolDetail(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+    try {
+      const obj = JSON.parse(s);
+      if (Array.isArray(obj)) {
+        const texts = obj.map((item) => {
+          if (item && item.type === 'content' && item.content && typeof item.content.text === 'string') return item.content.text;
+          if (item && typeof item.text === 'string') return item.text;
+          return typeof item === 'string' ? item : JSON.stringify(item);
+        }).filter(Boolean);
+        if (texts.length) return texts.join('\n').trim();
+      } else if (obj && typeof obj === 'object') {
+        const lines = [];
+        for (const [k, v] of Object.entries(obj)) {
+          const val = typeof v === 'string' ? v : JSON.stringify(v);
+          lines.push(`${k}: ${val}`);
+        }
+        return lines.join('\n');
+      }
+    } catch (e) {}
+  }
+  return s;
+}
+
+function renderInlineMd(escaped) {
+  const codes = [];
+  let s = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codes.length;
+    codes.push(`<code>${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    if (/^https?:\/\//i.test(url)) return `<a href="${url}" target="_blank" rel="noopener">${label}</a>`;
+    if (/^file:\/\//i.test(url)) return `<span class="file-pill" title="${url}">📄 ${label}</span>`;
+    return `<span class="file-pill">${label}</span>`;
+  });
+  s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/__([^_\n]+?)__/g, '<strong>$1</strong>');
+  s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[\s(>])\*([^*\n]+?)\*(?=[\s.,;:!?)]|$)/g, '$1<em>$2</em>');
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)]);
+  return s;
+}
+
+function renderMarkdown(raw) {
+  const src = String(raw || '').replace(/\r\n/g, '\n').trim();
+  if (!src) return '';
+  const blocks = [];
+  const withPlaceholders = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    const tag = lang ? `<div style="font-size:10px;color:#94a3b8;margin-bottom:4px">${esc(lang)}</div>` : '';
+    blocks.push(`<pre class="md-code">${tag}<code>${esc(code.replace(/\n$/, ''))}</code></pre>`);
+    return `\n\u0000BLOCK${idx}\u0000\n`;
+  });
+
+  const lines = withPlaceholders.split('\n');
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { i++; continue; }
+    const bMatch = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/);
+    if (bMatch) { out.push(blocks[Number(bMatch[1])]); i++; continue; }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) { out.push('<hr>'); i++; continue; }
+    const hMatch = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = Math.min(4, hMatch[1].length);
+      out.push(`<h${lvl}>${renderInlineMd(esc(hMatch[2]))}</h${lvl}>`);
+      i++; continue;
+    }
+    if (trimmed.startsWith('> ')) {
+      const q = [];
+      while (i < lines.length && lines[i].trim().startsWith('> ')) {
+        q.push(renderInlineMd(esc(lines[i].trim().slice(2))));
+        i++;
+      }
+      out.push(`<blockquote>${q.join('<br>')}</blockquote>`);
+      continue;
+    }
+    if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => renderInlineMd(esc(c.trim())));
+      const headers = parseRow(lines[i]);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim()) {
+        rows.push(parseRow(lines[i]));
+        i++;
+      }
+      out.push(`<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`);
+      continue;
+    }
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${renderInlineMd(esc(lines[i].trim().replace(/^[-*+]\s+/, '')))}</li>`);
+        i++;
+      }
+      out.push(`<ul>${items.join('')}</ul>`);
+      continue;
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+        items.push(`<li>${renderInlineMd(esc(lines[i].trim().replace(/^\d+\.\s+/, '')))}</li>`);
+        i++;
+      }
+      out.push(`<ol>${items.join('')}</ol>`);
+      continue;
+    }
+    const para = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+|(-{3,}|\*{3,}|_{3,})$|\u0000BLOCK\d+\u0000$)/.test(lines[i].trim())
+    ) {
+      para.push(renderInlineMd(esc(lines[i])));
+      i++;
+    }
+    out.push(`<p>${para.join('<br>')}</p>`);
+  }
+  return out.join('');
 }
 
 function fmtDur(sec) {
@@ -1400,7 +1595,7 @@ function renderRunList() {
       <div class="run-phase">${esc(r.scene_name || r.scene)} · ${esc(r.phase || label)}</div>
       <div class="run-meta">
         <span class="badge ${color}">${esc(label)}</span>
-        <span class="badge">🤖 ${esc(r.model || '默认模型')}</span>
+        <span class="badge">🤖 ${esc(fmtModelLabel(r.model))}</span>
         ${r.effort ? `<span class="badge purple">🧠 ${esc(r.effort)}</span>` : ''}
         ${tokTag ? `<span>${tokTag}</span>` : ''}
         <span>🔧 ${r.tool_count || 0}</span>
@@ -1447,21 +1642,31 @@ function renderModelsPanel() {
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <div>
         <h2 style="margin:0;font-size:16px">⚙️ 模型与思考强度管理</h2>
-        <div style="font-size:12px;color:var(--text-2);margin-top:2px">查看每个 Agent 当前与可用模型，支持按「全局默认」或「指定场景」即时切换模型与思考深度，下一次派发立即生效。</div>
+        <div style="font-size:12px;color:var(--text-2);margin-top:2px">查看每个 Agent 当前与可用模型，支持搜索筛选，并按「全局默认」或「指定场景」即时切换模型与思考深度。</div>
       </div>
-      <button class="btn sm" id="btnReloadCfg">↻ 刷新配置</button>
+      <div style="display:flex;gap:6px">
+        <button class="btn primary sm" id="btnProbeAll" ${state.probingAll ? 'disabled' : ''}>${state.probingAll ? '全部探测中…' : '🔍 一键探测全部'}</button>
+        <button class="btn sm" id="btnReloadCfg">↻ 刷新配置</button>
+      </div>
     </div>
     ${members.map((m) => {
       const scope = state.modelSceneSel[m.id] || 'global';
       const curOverride = scope === 'global' ? { model: m.model || '', effort: m.effort || '' } : ((scenes[scope] && scenes[scope].set && scenes[scope].set[m.id]) || { model: '', effort: '' });
       const draftModel = state.modelDraft[m.id + ':' + scope] !== undefined ? state.modelDraft[m.id + ':' + scope] : (curOverride.model || '');
       const draftEffort = state.effortDraft[m.id + ':' + scope] !== undefined ? state.effortDraft[m.id + ':' + scope] : (curOverride.effort || 'default');
-      const avail = m.cached_models || [];
+      const allItems = (m.cached_model_items && m.cached_model_items.length)
+        ? m.cached_model_items
+        : (m.cached_models || []).map((id) => ({ id, label: fmtModelLabel(id) }));
+      const q = (state.modelSearch[m.id] || '').trim().toLowerCase();
+      const filteredItems = q
+        ? allItems.filter((it) => it.id.toLowerCase().includes(q) || (it.label || '').toLowerCase().includes(q))
+        : allItems;
+      const memberEfforts = ['default', ...(m.cached_efforts && m.cached_efforts.length ? m.cached_efforts : ['low', 'medium', 'high', 'xhigh'])];
       const probing = state.probingMember === m.id;
       const sceneTags = sceneList.map((s) => {
         const ov = scenes[s.id] && scenes[s.id].set && scenes[s.id].set[m.id];
         if (!ov || (!ov.model && !ov.effort)) return '';
-        return `<span class="badge blue">${esc(s.name)}: ${esc(ov.model || '默认')}${ov.effort ? ' / ' + esc(ov.effort) : ''}</span>`;
+        return `<span class="badge blue">${esc(s.name)}: ${esc(fmtModelLabel(ov.model))}${ov.effort ? ' / ' + esc(ov.effort) : ''}</span>`;
       }).filter(Boolean).join('');
 
       return `<div class="model-card" data-member="${esc(m.id)}">
@@ -1469,7 +1674,7 @@ function renderModelsPanel() {
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <b style="font-size:14px">${esc(m.short || m.id)}</b>
             <span class="badge">${esc(m.id)} · ${esc(m.kind)}</span>
-            <span class="badge green">默认模型：${esc(m.model || m.detected_model || '工具自带默认')}</span>
+            <span class="badge green">默认模型：${esc(fmtModelLabel(m.model || m.detected_model))}</span>
             <span class="badge purple">默认强度：${esc(m.effort || m.detected_effort || '默认')}</span>
           </div>
           <button class="btn sm" data-probe="${esc(m.id)}" ${probing ? 'disabled' : ''}>${probing ? '探测中…' : '🔍 探测可用模型'}</button>
@@ -1488,15 +1693,50 @@ function renderModelsPanel() {
         <div class="form-row">
           <span style="font-size:12px;color:var(--text-2)">思考强度：</span>
           <div class="eff-group">
-            ${efforts.map((ef) => `<button class="eff-btn${draftEffort === ef ? ' active' : ''}" data-ef-m="${esc(m.id)}" data-ef-v="${esc(ef)}">${ef === 'default' ? '默认' : esc(ef)}</button>`).join('')}
+            ${memberEfforts.map((ef) => `<button class="eff-btn${draftEffort === ef ? ' active' : ''}" data-ef-m="${esc(m.id)}" data-ef-v="${esc(ef)}">${ef === 'default' ? '默认' : esc(ef)}</button>`).join('')}
           </div>
         </div>
-        ${avail.length ? `<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;color:var(--text-3)">已探测可用模型（点击填入）：</span><div class="model-chips">${avail.map((am) => `<button class="chip${draftModel === am ? ' active' : ''}" data-pick-m="${esc(m.id)}" data-pick-v="${esc(am)}">${esc(am)}</button>`).join('')}</div></div>` : `<div style="font-size:11px;color:var(--text-3)">点击右上角「🔍 探测可用模型」可获取该成员支持的具体模型清单，也可以直接手动输入模型名。</div>`}
+        ${allItems.length ? `<div style="display:flex;flex-direction:column;gap:6px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span style="font-size:11px;color:var(--text-3)">可用模型（共 ${allItems.length} 个${q ? `，匹配 ${filteredItems.length} 个` : ''}，点击填入）：</span>
+            ${allItems.length > 6 ? `<input class="inp" style="padding:3px 8px;width:180px;font-size:11.5px" data-msearch="${esc(m.id)}" value="${esc(state.modelSearch[m.id] || '')}" placeholder="搜索模型名…">` : ''}
+          </div>
+          <div class="model-chips">${filteredItems.map((it) => `<button class="chip${draftModel === it.id ? ' active' : ''}" data-pick-m="${esc(m.id)}" data-pick-v="${esc(it.id)}" title="${esc(it.id)}">${esc(it.label || it.id)}</button>`).join('') || '<span style="font-size:11px;color:var(--text-3)">无匹配模型</span>'}</div>
+        </div>` : `<div style="font-size:11px;color:var(--text-3)">点击右上角「🔍 探测可用模型」获取清单，或直接输入模型名。</div>`}
       </div>`;
     }).join('')}
   `;
 
   if ($('btnReloadCfg')) $('btnReloadCfg').onclick = loadConfigData;
+  if ($('btnProbeAll')) $('btnProbeAll').onclick = async () => {
+    state.probingAll = true;
+    renderModelsPanel();
+    for (const m of members) {
+      state.probingMember = m.id;
+      renderModelsPanel();
+      try {
+        const res = await fetch('/api/models/probe', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ member: m.id }),
+        });
+        const data = await res.json();
+        if (data.ok && data.config) state.configData = data.config;
+      } catch (e) {}
+    }
+    state.probingMember = '';
+    state.probingAll = false;
+    renderModelsPanel();
+  };
+  wrap.querySelectorAll('[data-msearch]').forEach((inp) => {
+    inp.oninput = () => {
+      state.modelSearch[inp.dataset.msearch] = inp.value;
+      const pos = inp.selectionStart;
+      const mid = inp.dataset.msearch;
+      renderModelsPanel();
+      const again = wrap.querySelector(`[data-msearch="${CSS.escape(mid)}"]`);
+      if (again) { again.focus(); again.setSelectionRange(pos, pos); }
+    };
+  });
   wrap.querySelectorAll('[data-scope]').forEach((sel) => {
     sel.onchange = () => { state.modelSceneSel[sel.dataset.scope] = sel.value; renderModelsPanel(); };
   });
@@ -1731,7 +1971,7 @@ function renderHero() {
           <span class="dot ${dotCls}"></span>
           <h1>${esc(m.caller_label || m.caller || '主助手')} → ${esc(m.short || m.member)} · ${esc(m.scene_name || m.scene)}</h1>
           <span class="badge ${stColor}">${esc(stLabel)}</span>
-          <span class="badge blue">🤖 ${esc(m.model || '默认模型')}</span>
+          <span class="badge blue">🤖 ${esc(fmtModelLabel(m.model))}</span>
           <span class="badge purple">🧠 强度：${esc(m.effort || '默认')}</span>
           <span class="badge">${m.remote ? '💻 ' + esc(m.host_name || '远程') : '🖥️ 本机'}</span>
           <span class="badge">${m.write ? '可改目录' : '只看不改'}</span>
@@ -1758,7 +1998,7 @@ function renderHero() {
     ${idleWarn ? `<div class="stall-banner">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待 API 响应，或子进程已卡住；你可以查看「原始日志」确认，或点击「停止任务」。</div>` : ''}
     ${m.error ? `<div class="err-banner">错误：${esc(m.error)}</div>` : ''}
     ${(m.problems && m.problems.length) ? `<div class="stall-banner">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}
-    ${state.showTask && m.task_preview ? `<div class="task-box">${esc(m.task_preview)}</div>` : ''}
+    ${state.showTask && m.task_preview ? `<div class="task-box md compact">${renderMarkdown(m.task_preview)}</div>` : ''}
     ${planHtml}
   `;
 
@@ -1819,9 +2059,16 @@ function renderTimeline() {
   pane.innerHTML = list.map((ev) => {
     const isErr = ev.type === 'error' || (ev.type === 'tool_end' && ev.meta && ev.meta.ok === false);
     const mono = ['tool_start', 'tool_update', 'tool_end', 'stderr'].includes(ev.type);
-    const body = ev.detail
-      ? `<pre class="ev-body${mono ? ' mono' : ''}${(!mono && ev.detail.length > 260) ? ' clamped' : ''}" onclick="this.classList.toggle('clamped')">${esc(ev.detail)}</pre>`
-      : '';
+    let body = '';
+    if (ev.detail) {
+      if (mono) {
+        const pretty = formatToolDetail(ev.detail);
+        body = `<pre class="ev-body mono">${esc(pretty)}</pre>`;
+      } else {
+        const isLong = ev.detail.length > 260;
+        body = `<div class="md compact${isLong ? ' clamped' : ''}" onclick="this.classList.toggle('clamped')">${renderMarkdown(ev.detail)}</div>`;
+      }
+    }
     return `<div class="ev type-${esc(ev.type)}${isErr ? ' is-err' : ''}">
       <div class="ev-head">
         <div class="ev-title"><span>${eventIcon(ev.type, ev.meta)}</span><span>${esc(ev.title || ev.type)}</span></div>
@@ -1852,12 +2099,13 @@ function renderFiles() {
 
 function renderOutput() {
   const pane = $('paneOutput');
-  const text = state.answer || (state.meta && state.meta.answer_preview) || '';
+  const rawText = state.answer || (state.meta && state.meta.answer_preview) || '';
+  const text = unwrapLegacyAnswer(rawText);
   if (!text) {
     pane.innerHTML = '<div style="padding:24px;text-align:center;color:var(--text-3)">任务完成后将在此显示完整回复内容</div>';
     return;
   }
-  pane.innerHTML = `<div style="display:flex;justify-content:flex-end"><button class="btn sm" id="btnCopyAns">复制回复</button></div><div class="answer-box">${esc(text)}</div>`;
+  pane.innerHTML = `<div style="display:flex;justify-content:flex-end"><button class="btn sm" id="btnCopyAns">复制回复</button></div><div class="answer-box md">${renderMarkdown(text)}</div>`;
   $('btnCopyAns').onclick = () => navigator.clipboard && navigator.clipboard.writeText(text);
 }
 

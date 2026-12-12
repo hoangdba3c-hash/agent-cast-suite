@@ -47,7 +47,9 @@ const state = {
   modelSceneSel: {},
   modelDraft: {},
   effortDraft: {},
+  modelSearch: {},
   probingMember: '',
+  probingAll: false,
   viewMode: 'overview',
   selectedId: '',
   manualSelection: false,
@@ -81,6 +83,148 @@ function showToast(msg) {
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
+}
+
+function fmtModelLabel(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return '默认模型'
+  if (s.startsWith('[') && s.endsWith(']')) {
+    try {
+      const arr = JSON.parse(s)
+      if (Array.isArray(arr) && arr.length >= 2) return `${arr[1]} (${arr[0]})`
+    } catch {}
+  }
+  return s
+}
+
+function unwrapLegacyAnswer(text) {
+  const s = String(text || '').trim()
+  if (s.startsWith("{'conversation_id':") && s.includes("'response':")) {
+    const m = s.match(/'response':\s*'([\s\S]*?)',\s*'(?:duration_seconds|num_turns|usage|status)'/)
+    if (m) return m[1].replace(/\\n/g, '\n').replace(/\\'/g, "'").replace(/\\\\/g, '\\')
+  }
+  return s
+}
+
+function formatToolDetail(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+    try {
+      const obj = JSON.parse(s)
+      if (Array.isArray(obj)) {
+        const texts = obj
+          .map((item) => {
+            if (item && item.type === 'content' && item.content && typeof item.content.text === 'string') return item.content.text
+            if (item && typeof item.text === 'string') return item.text
+            return typeof item === 'string' ? item : JSON.stringify(item)
+          })
+          .filter(Boolean)
+        if (texts.length) return texts.join('\n').trim()
+      } else if (obj && typeof obj === 'object') {
+        return Object.entries(obj)
+          .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+          .join('\n')
+      }
+    } catch {}
+  }
+  return s
+}
+
+function renderInlineMd(escaped) {
+  const codes = []
+  let s = escaped.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = codes.length
+    codes.push(`<code>${code}</code>`)
+    return `\u0000CODE${idx}\u0000`
+  })
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+    if (/^https?:\/\//i.test(url)) return `<a href="${url}" target="_blank" rel="noopener">${label}</a>`
+    if (/^file:\/\//i.test(url)) return `<span class="file-pill" data-file-uri="${url}" title="${url}">📄 ${label}</span>`
+    return `<span class="file-pill">${label}</span>`
+  })
+  s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+  s = s.replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
+  s = s.replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
+  s = s.replace(/(^|[\s(>])\*([^*\n]+?)\*(?=[\s.,;:!?)]|$)/g, '$1<em>$2</em>')
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codes[Number(i)])
+  return s
+}
+
+function renderMarkdown(raw) {
+  const src = String(raw || '').replace(/\r\n/g, '\n').trim()
+  if (!src) return ''
+  const blocks = []
+  const withPh = src.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length
+    const tag = lang ? `<div style="font-size:10px;color:#94a3b8;margin-bottom:3px">${esc(lang)}</div>` : ''
+    blocks.push(`<pre class="md-code">${tag}<code>${esc(code.replace(/\n$/, ''))}</code></pre>`)
+    return `\n\u0000BLOCK${idx}\u0000\n`
+  })
+  const lines = withPh.split('\n')
+  const out = []
+  let i = 0
+  while (i < lines.length) {
+    const trimmed = lines[i].trim()
+    if (!trimmed) { i++; continue }
+    const bm = trimmed.match(/^\u0000BLOCK(\d+)\u0000$/)
+    if (bm) { out.push(blocks[Number(bm[1])]); i++; continue }
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) { out.push('<hr>'); i++; continue }
+    const hm = trimmed.match(/^(#{1,6})\s+(.+)$/)
+    if (hm) { const lvl = Math.min(4, hm[1].length); out.push(`<h${lvl}>${renderInlineMd(esc(hm[2]))}</h${lvl}>`); i++; continue }
+    if (trimmed.startsWith('> ')) {
+      const q = []
+      while (i < lines.length && lines[i].trim().startsWith('> ')) { q.push(renderInlineMd(esc(lines[i].trim().slice(2)))); i++ }
+      out.push(`<blockquote>${q.join('<br>')}</blockquote>`)
+      continue
+    }
+    if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+      const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => renderInlineMd(esc(c.trim())))
+      const headers = parseRow(lines[i])
+      i += 2
+      const rows = []
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim()) { rows.push(parseRow(lines[i])); i++ }
+      out.push(`<table><thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table>`)
+      continue
+    }
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = []
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) { items.push(`<li>${renderInlineMd(esc(lines[i].trim().replace(/^[-*+]\s+/, '')))}</li>`); i++ }
+      out.push(`<ul>${items.join('')}</ul>`)
+      continue
+    }
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items = []
+      while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) { items.push(`<li>${renderInlineMd(esc(lines[i].trim().replace(/^\d+\.\s+/, '')))}</li>`); i++ }
+      out.push(`<ol>${items.join('')}</ol>`)
+      continue
+    }
+    const para = []
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+|(-{3,}|\*{3,}|_{3,})$|\u0000BLOCK\d+\u0000$)/.test(lines[i].trim())) {
+      para.push(renderInlineMd(esc(lines[i])))
+      i++
+    }
+    out.push(`<p>${para.join('<br>')}</p>`)
+  }
+  return out.join('')
+}
+
+function wireFilePills(container) {
+  container.querySelectorAll('[data-file-uri]').forEach((el) => {
+    el.onclick = async (e) => {
+      e.stopPropagation()
+      const uri = el.dataset.fileUri
+      if (!uri) return
+      try {
+        await app.request(
+          { method: 'com.google.antigravity/toggle-aux-pane', params: { tabType: 'fileView', uri } },
+          z.object({ isError: z.boolean().optional() }).passthrough(),
+        )
+      } catch {
+        showToast('无法直接打开：' + uri)
+      }
+    }
+  })
 }
 
 function fmtDur(sec) {
@@ -300,12 +444,14 @@ function renderModelsPane() {
   const members = cfg.members || []
   const scenes = cfg.scenes || {}
   const sceneList = cfg.scene_list || []
-  const efforts = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max']
 
   els.modelsPane.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
       <b style="font-size:13px">⚙️ 模型与思考强度管理</b>
-      <button class="btn xs" id="btnReloadCfg">↻ 刷新</button>
+      <div style="display:flex;gap:5px">
+        <button class="btn xs primary" id="btnProbeAll" ${state.probingAll ? 'disabled' : ''}>${state.probingAll ? '探测中…' : '🔍 全部探测'}</button>
+        <button class="btn xs" id="btnReloadCfg">↻ 刷新</button>
+      </div>
     </div>
     ${members
       .map((m) => {
@@ -317,37 +463,69 @@ function renderModelsPane() {
         const key = m.id + ':' + scope
         const draftModel = state.modelDraft[key] !== undefined ? state.modelDraft[key] : curOv.model || ''
         const draftEffort = state.effortDraft[key] !== undefined ? state.effortDraft[key] : curOv.effort || 'default'
-        const avail = m.cached_models || []
+        const allItems =
+          Array.isArray(m.cached_model_items) && m.cached_model_items.length
+            ? m.cached_model_items
+            : (m.cached_models || []).map((id) => ({ id, label: fmtModelLabel(id) }))
+        const q = (state.modelSearch[m.id] || '').trim().toLowerCase()
+        const filteredItems = q
+          ? allItems.filter((it) => it.id.toLowerCase().includes(q) || (it.label || '').toLowerCase().includes(q))
+          : allItems
+        const memberEfforts = ['default', ...(Array.isArray(m.cached_efforts) && m.cached_efforts.length ? m.cached_efforts : ['low', 'medium', 'high', 'xhigh'])]
         const probing = state.probingMember === m.id
         return `<div class="m-card">
           <div class="rc-top">
             <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
               <b>${esc(m.short || m.id)}</b>
               <span class="badge">${esc(m.id)}</span>
-              <span class="badge green">🤖 ${esc(m.model || m.detected_model || '默认')}</span>
+              <span class="badge green">🤖 ${esc(fmtModelLabel(m.model || m.detected_model))}</span>
               <span class="badge purple">🧠 ${esc(m.effort || m.detected_effort || '默认')}</span>
             </div>
-            <button class="btn xs" data-probe="${esc(m.id)}" ${probing ? 'disabled' : ''}>${probing ? '探测中…' : '🔍 探测模型'}</button>
+            <button class="btn xs" data-probe="${esc(m.id)}" ${probing ? 'disabled' : ''}>${probing ? '探测中…' : '🔍 探测'}</button>
           </div>
           <div class="m-row">
             <select class="m-sel" data-scope="${esc(m.id)}">
               <option value="global"${scope === 'global' ? ' selected' : ''}>全局默认</option>
               ${sceneList.map((s) => `<option value="${esc(s.id)}"${scope === s.id ? ' selected' : ''}>场景：${esc(s.name)}</option>`).join('')}
             </select>
-            <input class="m-inp" style="flex:1;min-width:130px" data-minput="${esc(m.id)}" value="${esc(draftModel)}" placeholder="模型名（留空默认）">
+            <input class="m-inp" style="flex:1;min-width:120px" data-minput="${esc(m.id)}" value="${esc(draftModel)}" placeholder="模型名（留空默认）">
             <button class="btn xs primary" data-save="${esc(m.id)}">💾 保存</button>
           </div>
           <div class="m-row">
             <span style="font-size:11px;color:var(--fg-3)">强度：</span>
-            ${efforts.map((ef) => `<button class="eff-btn${draftEffort === ef ? ' active' : ''}" data-ef-m="${esc(m.id)}" data-ef-v="${esc(ef)}">${ef === 'default' ? '默认' : esc(ef)}</button>`).join('')}
+            ${memberEfforts.map((ef) => `<button class="eff-btn${draftEffort === ef ? ' active' : ''}" data-ef-m="${esc(m.id)}" data-ef-v="${esc(ef)}">${ef === 'default' ? '默认' : esc(ef)}</button>`).join('')}
           </div>
-          ${avail.length ? `<div class="m-row">${avail.map((am) => `<button class="chip${draftModel === am ? ' active' : ''}" data-pick-m="${esc(m.id)}" data-pick-v="${esc(am)}">${esc(am)}</button>`).join('')}</div>` : '<div style="font-size:11px;color:var(--fg-3)">点「🔍 探测模型」获取可选模型列表，或直接输入模型名。</div>'}
+          ${allItems.length ? `${allItems.length > 5 ? `<input class="m-inp" style="width:100%" data-msearch="${esc(m.id)}" value="${esc(state.modelSearch[m.id] || '')}" placeholder="搜索 ${allItems.length} 个可用模型…">` : ''}<div class="m-chips">${filteredItems.map((it) => `<button class="chip${draftModel === it.id ? ' active' : ''}" data-pick-m="${esc(m.id)}" data-pick-v="${esc(it.id)}" title="${esc(it.id)}">${esc(it.label || it.id)}</button>`).join('') || '<span style="font-size:11px;color:var(--fg-3)">无匹配模型</span>'}</div>` : '<div style="font-size:11px;color:var(--fg-3)">点「🔍 探测」获取可选模型，或直接输入模型名。</div>'}
         </div>`
       })
       .join('')}
   `
 
   if ($('btnReloadCfg')) $('btnReloadCfg').onclick = loadConfigData
+  if ($('btnProbeAll')) $('btnProbeAll').onclick = async () => {
+    state.probingAll = true
+    renderModelsPane()
+    for (const m of members) {
+      state.probingMember = m.id
+      renderModelsPane()
+      const res = await callServer('cast_app_probe_models', { member: m.id })
+      if (res?.ok && res.config) state.configData = res.config
+    }
+    state.probingMember = ''
+    state.probingAll = false
+    showToast('全部成员模型探测完成')
+    renderModelsPane()
+  }
+  els.modelsPane.querySelectorAll('[data-msearch]').forEach((inp) => {
+    inp.oninput = () => {
+      const mid = inp.dataset.msearch
+      const pos = inp.selectionStart
+      state.modelSearch[mid] = inp.value
+      renderModelsPane()
+      const again = els.modelsPane.querySelector(`[data-msearch="${CSS.escape(mid)}"]`)
+      if (again) { again.focus(); again.setSelectionRange(pos, pos) }
+    }
+  })
   els.modelsPane.querySelectorAll('[data-scope]').forEach((sel) => {
     sel.onchange = () => {
       state.modelSceneSel[sel.dataset.scope] = sel.value
@@ -559,7 +737,7 @@ function renderHero() {
         <span class="dot ${dotCls}"></span>
         <h2>${esc(m.caller_label || m.caller || '主助手')} → ${esc(m.short || m.member)} · ${esc(m.scene_name || m.scene)}</h2>
         <span class="badge ${stColor}">${esc(stLabel)}</span>
-        <span class="badge blue">🤖 ${esc(m.model || '默认模型')}</span>
+        <span class="badge blue">🤖 ${esc(fmtModelLabel(m.model))}</span>
         <span class="badge purple">🧠 ${esc(m.effort || '默认')}</span>
         <span class="badge">${m.write ? '可写' : '只读'}</span>
       </div>
@@ -583,7 +761,7 @@ function renderHero() {
     ${idleWarn ? `<div class="banner warn">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待响应或已卡住。可切到「日志」查看或点击「停止」。</div>` : ''}
     ${m.error ? `<div class="banner err">错误：${esc(m.error)}</div>` : ''}
     ${(m.problems && m.problems.length) ? `<div class="banner warn">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}
-    ${state.showTask && m.task_preview ? `<div class="task-preview">${esc(m.task_preview)}</div>` : ''}
+    ${state.showTask && m.task_preview ? `<div class="task-preview md compact">${renderMarkdown(m.task_preview)}</div>` : ''}
     ${planHtml}
   `
 
@@ -654,10 +832,15 @@ function renderTimeline() {
     .map((ev) => {
       const isErr = ev.type === 'error' || (ev.type === 'tool_end' && ev.meta && ev.meta.ok === false)
       const mono = ['tool_start', 'tool_update', 'tool_end', 'stderr'].includes(ev.type)
-      const clamp = !mono && ev.detail && ev.detail.length > 220 ? ' clamped' : ''
-      const body = ev.detail
-        ? `<pre class="ev-body${mono ? ' mono' : ''}${clamp}">${esc(ev.detail)}</pre>`
-        : ''
+      let body = ''
+      if (ev.detail) {
+        if (mono) {
+          body = `<pre class="ev-body mono">${esc(formatToolDetail(ev.detail))}</pre>`
+        } else {
+          const clamp = ev.detail.length > 220 ? ' clamped' : ''
+          body = `<div class="md compact${clamp}">${renderMarkdown(ev.detail)}</div>`
+        }
+      }
       return `<div class="ev type-${esc(ev.type)}${isErr ? ' is-err' : ''}">
         <div class="ev-head">
           <div class="ev-title"><span>${eventIcon(ev.type, ev.meta)}</span><span>${esc(ev.title || ev.type)}</span></div>
@@ -668,9 +851,10 @@ function renderTimeline() {
     })
     .join('')
 
-  els.paneTimeline.querySelectorAll('.ev-body.clamped').forEach((el) => {
+  els.paneTimeline.querySelectorAll('.md.clamped').forEach((el) => {
     el.onclick = () => el.classList.toggle('clamped')
   })
+  wireFilePills(els.paneTimeline)
 
   if (state.pinnedBottom) {
     els.paneTimeline.scrollTop = els.paneTimeline.scrollHeight
@@ -715,12 +899,14 @@ function renderFiles() {
 }
 
 function renderOutput() {
-  const text = state.answer || (state.meta && state.meta.answer_preview) || ''
+  const rawText = state.answer || (state.meta && state.meta.answer_preview) || ''
+  const text = unwrapLegacyAnswer(rawText)
   if (!text) {
     els.paneOutput.innerHTML = '<div style="padding:18px;text-align:center;color:var(--fg-3)">任务完成后将在此显示回复内容</div>'
     return
   }
-  els.paneOutput.innerHTML = `<div style="display:flex;justify-content:flex-end"><button class="btn xs" id="btnCopyAns">复制回复</button></div><div class="answer-card">${esc(text)}</div>`
+  els.paneOutput.innerHTML = `<div style="display:flex;justify-content:flex-end"><button class="btn xs" id="btnCopyAns">复制回复</button></div><div class="answer-card md">${renderMarkdown(text)}</div>`
+  wireFilePills(els.paneOutput)
   $('btnCopyAns').onclick = async () => {
     try {
       await navigator.clipboard.writeText(text)

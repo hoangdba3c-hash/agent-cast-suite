@@ -167,7 +167,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 AUTH_ERROR_RE = re.compile(r"login|sign.?in|登录|authenticat|unauthori[sz]ed|api.?key|not logged in", re.I)
 VALID_KINDS: tuple[str, ...] = ("codex", "claude", "agy", "zcode", "openclaw", "acp")
 VALID_ACCESS: tuple[str, ...] = ("read", "write")
-VALID_EFFORTS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
+VALID_EFFORTS: tuple[str, ...] = ("", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 SCENE_META_KEYS: frozenset[str] = frozenset(
     {"no", "name", "say", "gist", "when", "access", "effort", "prefer", "max_rounds", "exec", "diff", "task", "after"}
 )
@@ -2022,6 +2022,7 @@ def _probe_member_models(config: Config, name: str) -> dict[str, Any]:
         "member": name,
         "kind": member["kind"],
         "models": [],
+        "model_items": [],
         "efforts": ["low", "medium", "high", "xhigh"],
         "current_model": member.get("model") or "",
         "current_effort": member.get("effort") or "",
@@ -2043,18 +2044,30 @@ def _probe_member_models(config: Config, name: str) -> dict[str, Any]:
             raise Fail(f"找不到 {name} 的程序：{program}，重新跑一次 setup", 1)
         except subprocess.TimeoutExpired:
             raise Fail(f"读取 {name} 的模型列表超时，请稍后再试", 2)
-        raw = _strip_ansi((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        raw = _strip_ansi(proc.stdout or "").strip()
         result["raw_output"] = raw
-        parsed_models: list[str] = []
+        items: list[dict[str, str]] = []
+        seen: set[str] = set()
         for line in raw.splitlines():
             s = line.strip()
-            if not s or s.startswith(("#", "-", "=")) or "Available" in s or "模型" in s:
+            if not s or s.startswith(("#", "-", "=")):
                 continue
-            tok = s.split()[0].strip("*•,`")
-            if re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{2,}$", tok) and tok.lower() not in ("model", "id", "name", "default", "status"):
-                if tok not in parsed_models:
-                    parsed_models.append(tok)
-        result["models"] = parsed_models
+            if "\t" in s:
+                mid, _, mlabel = s.partition("\t")
+                mid, mlabel = mid.strip(), mlabel.strip()
+            else:
+                parts = s.split(None, 1)
+                mid = parts[0].strip("*•,`")
+                mlabel = parts[1].strip() if len(parts) > 1 else mid
+            if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{2,}$", mid):
+                continue
+            if mid.lower() in ("model", "id", "name", "default", "status", "fetching", "available"):
+                continue
+            if mid not in seen:
+                seen.add(mid)
+                items.append({"id": mid, "label": mlabel or mid})
+        result["model_items"] = items
+        result["models"] = [it["id"] for it in items]
         result["efforts"] = ["none", "low", "medium", "high", "xhigh", "max"]
         result["source"] = "cli"
     elif member["kind"] == "acp":
@@ -2068,7 +2081,9 @@ def _probe_member_models(config: Config, name: str) -> dict[str, Any]:
             raise Fail(f"找不到 {name} 的程序：{program}，重新跑一次 setup", 1)
         info = got.get("info") or {}
         cur = got.get("current") or {}  # type: ignore[call-overload]
-        result["models"] = [str(x) for x in info.get("model") or [] if x]
+        raw_models = [str(x) for x in info.get("model") or [] if x]
+        result["models"] = raw_models
+        result["model_items"] = [{"id": m, "label": cast_monitor.format_model_label(m)} for m in raw_models]
         result["efforts"] = [str(x) for x in info.get("effort") or [] if x] or ["low", "medium", "high", "xhigh"]
         result["modes"] = [str(x) for x in info.get("mode") or [] if x]
         if cur.get("model") and not result["current_model"]:
@@ -2082,15 +2097,61 @@ def _probe_member_models(config: Config, name: str) -> dict[str, Any]:
             result["current_model"] = def_m
         if def_e and not result["current_effort"]:
             result["current_effort"] = def_e
-        presets = [def_m] if def_m else []
-        for cand in ("gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5-codex", "o3", "o4-mini"):
-            if cand not in presets:
-                presets.append(cand)
-        result["models"] = presets
-        result["efforts"] = ["low", "medium", "high", "xhigh"]
-        result["source"] = "config"
+        items, cached_efforts = cast_monitor.read_codex_models_catalog()
+        if def_m and not any(it["id"] == def_m for it in items):
+            items.insert(0, {"id": def_m, "label": def_m})
+        if not items:
+            items = [{"id": m, "label": m} for m in ("gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "o3", "o4-mini")]
+        result["model_items"] = items
+        result["models"] = [it["id"] for it in items]
+        result["efforts"] = cached_efforts or ["low", "medium", "high", "xhigh", "max"]
+        result["source"] = "codex_cache" if cached_efforts else "config"
+    elif member["kind"] == "openclaw":
+        items = []
+        seen_oc: set[str] = set()
+        try:
+            proc = subprocess.run(
+                _normalize_launch_cmd([program, "models", "list", "--json"]),
+                env=environment(member),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+            )
+            parsed = json.loads(proc.stdout) if proc.stdout.strip().startswith(("[", "{")) else None
+            raw_list = parsed if isinstance(parsed, list) else (parsed.get("models") if isinstance(parsed, dict) else [])
+            for entry in raw_list or []:
+                mid = str(entry.get("id") or entry.get("key") or entry.get("model") or entry) if isinstance(entry, dict) else str(entry)
+                lbl = str(entry.get("name") or entry.get("label") or mid) if isinstance(entry, dict) else mid
+                if mid and mid not in seen_oc:
+                    seen_oc.add(mid)
+                    items.append({"id": mid, "label": lbl})
+        except Exception:
+            pass
+        oc_cfg = os.path.expanduser("~/.openclaw/openclaw.json")
+        if not items and os.path.isfile(oc_cfg):
+            try:
+                raw_oc = json.load(open(oc_cfg, encoding="utf-8", errors="replace"))
+                primary = (((raw_oc.get("agents") or {}).get("defaults") or {}).get("model") or {}).get("primary")
+                if primary and isinstance(primary, str):
+                    items.append({"id": primary, "label": primary})
+                    if not result["current_model"]:
+                        result["current_model"] = primary
+            except Exception:
+                pass
+        result["model_items"] = items
+        result["models"] = [it["id"] for it in items]
+        result["efforts"] = ["off", "low", "medium", "high", "ultra"]
+        result["source"] = "openclaw" if items else "preset"
     elif member["kind"] == "claude":
-        result["models"] = ["opus", "sonnet", "haiku"]
+        items = [
+            {"id": "opus", "label": "Claude Opus (别名)"},
+            {"id": "sonnet", "label": "Claude Sonnet (别名)"},
+            {"id": "haiku", "label": "Claude Haiku (别名)"},
+        ]
+        result["model_items"] = items
+        result["models"] = [it["id"] for it in items]
         result["efforts"] = ["low", "medium", "high", "max"]
         result["source"] = "preset"
     cast_monitor.save_models_cache_entry(config_path(), name, result)

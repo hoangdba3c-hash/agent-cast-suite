@@ -120,7 +120,54 @@ def read_codex_default_model() -> tuple[str, str]:
     return (m.group(1).strip() if m else ""), (e.group(1).strip() if e else "")
 
 
-VALID_EFFORT_VALUES: frozenset[str] = frozenset({"", "default", "none", "low", "medium", "high", "xhigh", "max"})
+def read_codex_models_catalog() -> tuple[list[dict[str, str]], list[str]]:
+    """Read official Codex model slugs, display names, and reasoning levels from ~/.codex/models_cache.json."""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    efforts: list[str] = []
+    for fname in ("models_cache.json", "models_cache.codex_work_desktop.json"):
+        path = os.path.expanduser(f"~/.codex/{fname}")
+        if not os.path.isfile(path):
+            continue
+        try:
+            raw = json.load(open(path, encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        models_raw = raw.get("models") if isinstance(raw, dict) else None
+        if not isinstance(models_raw, list):
+            continue
+        visible = [m for m in models_raw if isinstance(m, dict) and m.get("visibility") == "list"]
+        pool = visible or [m for m in models_raw if isinstance(m, dict)]
+        pool.sort(key=lambda x: int(x.get("priority") or 999))
+        for m in pool:
+            slug = str(m.get("slug") or m.get("id") or "").strip()
+            if not slug or slug in seen:
+                continue
+            seen.add(slug)
+            disp = str(m.get("display_name") or slug).strip()
+            items.append({"id": slug, "label": disp if disp != slug else slug})
+            for lvl in m.get("supported_reasoning_levels") or []:
+                ef = str(lvl.get("effort") if isinstance(lvl, dict) else lvl or "").strip()
+                if ef and ef not in efforts:
+                    efforts.append(ef)
+    return items, efforts
+
+
+def format_model_label(raw_id: str) -> str:
+    s = str(raw_id or "").strip()
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            arr = json.loads(s)
+            if isinstance(arr, list) and len(arr) >= 2:
+                return f"{arr[1]} ({arr[0]})"
+        except ValueError:
+            pass
+    return s
+
+
+VALID_EFFORT_VALUES: frozenset[str] = frozenset(
+    {"", "default", "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
 
 
 def update_member_model_config(

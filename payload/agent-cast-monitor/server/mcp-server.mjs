@@ -100,7 +100,7 @@ const DEFAULT_SCENES = [
   { id: 'review', name: '审改动' },
   { id: 'ask', name: '随便问' },
 ]
-const VALID_EFFORTS = new Set(['', 'default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'])
+const VALID_EFFORTS = new Set(['', 'default', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'])
 
 function getModelsCachePath() {
   return join(dirname(getConfigPath()), 'models-cache.json')
@@ -119,16 +119,61 @@ function readCodexDefaults() {
   }
 }
 
+function readCodexModelsCatalog() {
+  const items = []
+  const seen = new Set()
+  const efforts = []
+  for (const fname of ['models_cache.json', 'models_cache.codex_work_desktop.json']) {
+    const raw = readJsonSafe(join(homedir(), '.codex', fname))
+    const list = raw && Array.isArray(raw.models) ? raw.models : []
+    const visible = list.filter((m) => m && m.visibility === 'list')
+    const pool = (visible.length ? visible : list).slice().sort((a, b) => Number(a?.priority || 999) - Number(b?.priority || 999))
+    for (const m of pool) {
+      const slug = String(m?.slug || m?.id || '').trim()
+      if (!slug || seen.has(slug)) continue
+      seen.add(slug)
+      const disp = String(m?.display_name || slug).trim()
+      items.push({ id: slug, label: disp || slug })
+      for (const lvl of m?.supported_reasoning_levels || []) {
+        const ef = String(typeof lvl === 'object' ? lvl?.effort : lvl || '').trim()
+        if (ef && !efforts.includes(ef)) efforts.push(ef)
+      }
+    }
+  }
+  return { items, efforts }
+}
+
+function formatModelLabel(rawId) {
+  const s = String(rawId || '').trim()
+  if (s.startsWith('[') && s.endsWith(']')) {
+    try {
+      const arr = JSON.parse(s)
+      if (Array.isArray(arr) && arr.length >= 2) return `${arr[1]} (${arr[0]})`
+    } catch {}
+  }
+  return s
+}
+
 function readConfigMembers() {
   const raw = readJsonSafe(getConfigPath())
   if (!raw || typeof raw !== 'object' || !raw.members) return []
   const tested = raw.tested || {}
   const cache = readJsonSafe(getModelsCachePath()) || {}
   const codexDef = readCodexDefaults()
+  const codexCat = readCodexModelsCatalog()
   return Object.entries(raw.members).map(([id, m]) => {
     const t = tested[id] || {}
     const c = cache[id] || {}
     const kind = (m && m.kind) || ''
+    let modelItems = Array.isArray(c.model_items) && c.model_items.length
+      ? c.model_items
+      : (Array.isArray(c.models) ? c.models.map((x) => ({ id: String(x), label: formatModelLabel(x) })) : [])
+    if (!modelItems.length && kind === 'codex' && codexCat.items.length) {
+      modelItems = codexCat.items
+    }
+    const efforts = Array.isArray(c.efforts) && c.efforts.length
+      ? c.efforts
+      : (kind === 'codex' && codexCat.efforts.length ? codexCat.efforts : ['low', 'medium', 'high', 'xhigh'])
     return {
       id,
       short: (m && m.short) || id,
@@ -138,8 +183,9 @@ function readConfigMembers() {
       effort: (m && m.effort) || '',
       detected_model: c.current_model || (kind === 'codex' ? codexDef.model : '') || '',
       detected_effort: c.current_effort || (kind === 'codex' ? codexDef.effort : '') || '',
-      cached_models: Array.isArray(c.models) ? c.models : [],
-      cached_efforts: Array.isArray(c.efforts) && c.efforts.length ? c.efforts : ['low', 'medium', 'high', 'xhigh'],
+      cached_models: modelItems.map((it) => it.id),
+      cached_model_items: modelItems,
+      cached_efforts: efforts,
       cache_updated_at: c.updated_at || null,
       answers: t.answers ?? null,
       writes: t.writes ?? null,
