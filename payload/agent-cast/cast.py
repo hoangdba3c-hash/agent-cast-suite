@@ -1044,6 +1044,21 @@ def call_codex(
     fd, out = tempfile.mkstemp(prefix="cast-answer.")
     os.close(fd)
     parser = CodexStreamParser(tracker)
+    if tracker is not None and (not model or not effort):
+        def_m, def_e = cast_monitor.read_codex_default_model()
+        tracker.set_model_info(model or def_m, effort or def_e)
+
+    def _on_codex_stderr(line: str) -> None:
+        if tracker is not None:
+            clean = _strip_ansi(line).strip()
+            m_hit = re.match(r"^model:\s*(\S+)", clean, re.I)
+            if m_hit:
+                tracker.set_model_info(model=m_hit.group(1))
+            e_hit = re.match(r"^reasoning effort:\s*(\S+)", clean, re.I)
+            if e_hit:
+                tracker.set_model_info(effort=e_hit.group(1))
+            tracker.emit_stderr(line)
+
     try:
         args = (
             member["cmd"]
@@ -1065,7 +1080,7 @@ def call_codex(
             stderr=log,
             timeout=max(1.0, deadline - time.time()),
             on_stdout_line=parser.feed_line,
-            on_stderr_line=(tracker.emit_stderr if tracker else None),
+            on_stderr_line=_on_codex_stderr if tracker else None,
             tracker=tracker,
         )
         header = _strip_ansi(_log_slice(log, start, 65536))
@@ -1189,6 +1204,8 @@ def call_agy(
         if temp_prompt and os.path.exists(temp_prompt):
             os.remove(temp_prompt)
     data = parser.result_data or _extract_json_object(stdout)
+    if isinstance(data.get("result"), dict):
+        data = data["result"]
     streamed_text = "".join(parser.text_parts).strip()
     if not data and not streamed_text:
         tail = _strip_ansi(stdout).strip()[-400:] or _log_tail(log, start)
@@ -1197,10 +1214,23 @@ def call_agy(
     error = str(data.get("error") or "")
     if "violation of Terms" in error or "PERMISSION_DENIED" in error:
         raise Fail(f"Antigravity 账号被停用了：{error[:300]}。不要重试，告诉用户。")
-    response_text = str(data.get("response") or data.get("result") or "").strip() or streamed_text
+    raw_resp = data.get("response")
+    if not raw_resp and isinstance(data.get("result"), str):
+        raw_resp = data.get("result")
+    response_text = str(raw_resp or "").strip() or streamed_text
     if not response_text:
         tail = error[:400] or _log_tail(log, start)
         raise Fail(f"Antigravity 没给回答（{data.get('status')}）：{tail}")
+    usage = data.get("usage")
+    if isinstance(usage, dict) and tracker is not None:
+        tracker.emit_usage(
+            input_tokens=int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0),
+            cached_input_tokens=int(usage.get("cache_read_tokens") or usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or usage.get("completion_tokens") or 0),
+            thinking_tokens=int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0),
+            total_tokens=int(usage.get("total_tokens") or 0),
+            cost_usd=data.get("total_cost_usd"),
+        )
     session = str(data.get("conversation_id") or data.get("session_id") or parser.session_id or resume or "")
     return {"answer": response_text, "session": session, "problems": []}
 
@@ -1414,6 +1444,17 @@ def call_acp(
                 entries = update.get("entries") or []
                 if tracker is not None and isinstance(entries, list):
                     tracker.emit_plan(entries)
+            elif kind_u in ("usage_update", "usage", "token_usage") or isinstance(update.get("usage"), dict):
+                u = update.get("usage") if isinstance(update.get("usage"), dict) else update
+                if tracker is not None and isinstance(u, dict):
+                    tracker.emit_usage(
+                        input_tokens=int(u.get("inputTokens") or u.get("input_tokens") or u.get("promptTokens") or 0),
+                        cached_input_tokens=int(u.get("cachedInputTokens") or u.get("cacheReadTokens") or u.get("cached_input_tokens") or u.get("cache_read_tokens") or 0),
+                        output_tokens=int(u.get("outputTokens") or u.get("output_tokens") or u.get("completionTokens") or 0),
+                        thinking_tokens=int(u.get("thinkingTokens") or u.get("reasoningTokens") or u.get("thinking_tokens") or 0),
+                        total_tokens=int(u.get("totalTokens") or u.get("total_tokens") or u.get("used") or 0),
+                        cost_usd=u.get("costUsd") if u.get("costUsd") is not None else u.get("cost_usd"),
+                    )
         elif method == "session/request_permission":
             # Granted, whatever it is: what the member may do was said in the prompt.
             asked = params.get("toolCall") or {}
@@ -1509,7 +1550,28 @@ def call_acp(
             return option, choices(option) if option else [{"value": v} for v in older[what][2]]
 
         info: dict[str, list[Any]] = {what: [c.get("value") for c in offered(what)[1]] for what in keys}
+        cur_vals: dict[str, str] = {}
+        for what in ("model", "effort", "mode"):
+            opt, _ = offered(what)
+            if opt and opt.get("currentValue"):
+                cur_vals[what] = str(opt["currentValue"])
+        if not cur_vals.get("model") and isinstance(opened.get("models"), dict) and opened["models"].get("currentModelId"):
+            cur_vals["model"] = str(opened["models"]["currentModelId"])
         log.write(f"[可选] {json.dumps(info, ensure_ascii=False)}\n")
+        if tracker is not None:
+            tracker.set_model_info(model or cur_vals.get("model", ""), effort or cur_vals.get("effort", ""))
+            if info.get("model") or info.get("effort"):
+                cast_monitor.save_models_cache_entry(
+                    config_path(),
+                    tracker.meta.get("member") or "",
+                    {
+                        "models": [str(x) for x in info.get("model") or [] if x],
+                        "efforts": [str(x) for x in info.get("effort") or [] if x],
+                        "current_model": cur_vals.get("model", ""),
+                        "current_effort": cur_vals.get("effort", ""),
+                        "source": "acp",
+                    },
+                )
 
         def pick(what: str, label: str, value: str) -> None:
             option, have = offered(what)
@@ -1530,7 +1592,7 @@ def call_acp(
                 request(older[what][0], {"sessionId": session, older[what][1]: hit[0]["value"]})
 
         if prompt is None:
-            return {"answer": "", "session": session, "problems": [], "info": info}
+            return {"answer": "", "session": session, "problems": [], "info": info, "current": cur_vals}  # type: ignore[typeddict-unknown-key]
         if model:
             if resume and not info["model"]:
                 log.write(f"[模型] 续聊未返回可选列表，沿用原会话模型（预设为 {model}）\n")
@@ -1547,6 +1609,17 @@ def call_acp(
         if tracker is not None:
             tracker.emit("status", title="已发送任务", status="thinking", phase="等待助手思考与响应…")
         finished = request("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]})
+        if tracker is not None:
+            fin_u = finished.get("usage") or (finished.get("_meta") or {}).get("usage")
+            if isinstance(fin_u, dict):
+                tracker.emit_usage(
+                    input_tokens=int(fin_u.get("inputTokens") or fin_u.get("input_tokens") or fin_u.get("promptTokens") or 0),
+                    cached_input_tokens=int(fin_u.get("cachedInputTokens") or fin_u.get("cacheReadTokens") or fin_u.get("cached_input_tokens") or 0),
+                    output_tokens=int(fin_u.get("outputTokens") or fin_u.get("output_tokens") or fin_u.get("completionTokens") or 0),
+                    thinking_tokens=int(fin_u.get("thinkingTokens") or fin_u.get("reasoningTokens") or fin_u.get("thinking_tokens") or 0),
+                    total_tokens=int(fin_u.get("totalTokens") or fin_u.get("total_tokens") or 0),
+                    cost_usd=fin_u.get("costUsd") if fin_u.get("costUsd") is not None else fin_u.get("cost_usd"),
+                )
         if finished.get("stopReason") not in (None, "end_turn"):
             problems.append(f"它没有正常答完（{finished.get('stopReason')}）")
         said = [part.strip() for part in state["parts"]]
@@ -1942,33 +2015,109 @@ def reset(args: list[str]) -> None:
     print(f"设置与运行状态已清空（{cfg}）。用户自己加的场景还在。下次用会重新找一遍这台电脑上的助手。")
 
 
-def models(args: list[str]) -> None:
-    config = load()
-    if len(args) != 1 or args[0] not in config["members"]:
-        raise Fail(f"用法：models <成员>，现有：{'、'.join(config['members'])}", 1)
-    member = config["members"][args[0]]
+def _probe_member_models(config: Config, name: str) -> dict[str, Any]:
+    member = config["members"][name]
     program = newest(member["cmd"][0]) or member["cmd"][0]
+    result: dict[str, Any] = {
+        "member": name,
+        "kind": member["kind"],
+        "models": [],
+        "efforts": ["low", "medium", "high", "xhigh"],
+        "current_model": member.get("model") or "",
+        "current_effort": member.get("effort") or "",
+        "source": "preset",
+        "raw_output": "",
+    }
     if member["kind"] == "agy":
-        print("这个工具的模型名自带思考深度（结尾的 low、medium、high、xhigh）：")
         try:
-            subprocess.run(_normalize_launch_cmd([program, "models"]), env=environment(member), timeout=60)
+            proc = subprocess.run(
+                _normalize_launch_cmd([program, "models"]),
+                env=environment(member),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
         except FileNotFoundError:
-            raise Fail(f"找不到 {args[0]} 的程序：{program}，重新跑一次 setup", 1)
+            raise Fail(f"找不到 {name} 的程序：{program}，重新跑一次 setup", 1)
         except subprocess.TimeoutExpired:
-            raise Fail(f"读取 {args[0]} 的模型列表超时，请稍后再试", 2)
+            raise Fail(f"读取 {name} 的模型列表超时，请稍后再试", 2)
+        raw = _strip_ansi((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        result["raw_output"] = raw
+        parsed_models: list[str] = []
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith(("#", "-", "=")) or "Available" in s or "模型" in s:
+                continue
+            tok = s.split()[0].strip("*•,`")
+            if re.match(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{2,}$", tok) and tok.lower() not in ("model", "id", "name", "default", "status"):
+                if tok not in parsed_models:
+                    parsed_models.append(tok)
+        result["models"] = parsed_models
+        result["efforts"] = ["none", "low", "medium", "high", "xhigh", "max"]
+        result["source"] = "cli"
     elif member["kind"] == "acp":
         try:
             with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
-                info = call_acp(
+                got = call_acp(
                     dict(member, cmd=[program] + member["cmd"][1:]),  # type: ignore[arg-type]
                     "", "", tempfile.gettempdir(), None, False, None, log, time.time() + 120,
-                )["info"]
+                )
         except FileNotFoundError:
-            raise Fail(f"找不到 {args[0]} 的程序：{program}，重新跑一次 setup", 1)
-        for kind, label in (("model", "模型"), ("effort", "深度"), ("mode", "模式")):
-            print(f"{label}：{'、'.join(map(str, info[kind])) or '它没给出可选项，只能用它自己的默认'}")
+            raise Fail(f"找不到 {name} 的程序：{program}，重新跑一次 setup", 1)
+        info = got.get("info") or {}
+        cur = got.get("current") or {}  # type: ignore[call-overload]
+        result["models"] = [str(x) for x in info.get("model") or [] if x]
+        result["efforts"] = [str(x) for x in info.get("effort") or [] if x] or ["low", "medium", "high", "xhigh"]
+        result["modes"] = [str(x) for x in info.get("mode") or [] if x]
+        if cur.get("model") and not result["current_model"]:
+            result["current_model"] = str(cur["model"])
+        if cur.get("effort") and not result["current_effort"]:
+            result["current_effort"] = str(cur["effort"])
+        result["source"] = "acp"
+    elif member["kind"] == "codex":
+        def_m, def_e = cast_monitor.read_codex_default_model()
+        if def_m and not result["current_model"]:
+            result["current_model"] = def_m
+        if def_e and not result["current_effort"]:
+            result["current_effort"] = def_e
+        presets = [def_m] if def_m else []
+        for cand in ("gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-5-codex", "o3", "o4-mini"):
+            if cand not in presets:
+                presets.append(cand)
+        result["models"] = presets
+        result["efforts"] = ["low", "medium", "high", "xhigh"]
+        result["source"] = "config"
+    elif member["kind"] == "claude":
+        result["models"] = ["opus", "sonnet", "haiku"]
+        result["efforts"] = ["low", "medium", "high", "max"]
+        result["source"] = "preset"
+    cast_monitor.save_models_cache_entry(config_path(), name, result)
+    return result
+
+
+def models(args: list[str]) -> None:
+    switched = flags(args, "--json")
+    config = load()
+    if len(args) != 1 or args[0] not in config["members"]:
+        raise Fail(f"用法：models <成员> [--json]，现有：{'、'.join(config['members'])}", 1)
+    res = _probe_member_models(config, args[0])
+    if "json" in switched:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if res["kind"] == "agy":
+        print("这个工具的模型名自带思考深度（结尾的 low、medium、high、xhigh）：")
+        if res.get("raw_output"):
+            print(res["raw_output"])
+    elif res["kind"] == "acp":
+        for kind, label in (("models", "模型"), ("efforts", "深度"), ("modes", "模式")):
+            vals = res.get(kind) or []
+            print(f"{label}：{'、'.join(map(str, vals)) or '它没给出可选项，只能用它自己的默认'}")
     else:
-        print("这个工具无法自动列出模型，模型名照它自己的叫法填，深度一般是 low、medium、high、xhigh；填错了第一次调用就会报。")
+        print(f"当前默认模型：{res.get('current_model') or '默认'}，思考强度：{res.get('current_effort') or '默认'}")
+        print(f"常用参考模型：{'、'.join(res.get('models') or []) or '按该工具自己的模型名填写'}")
+        print(f"可选思考深度：{'、'.join(res.get('efforts') or [])}")
     print("提示：若用户只说“最强/更快”，把可选列表与官方定位推荐给用户确认，不要自行猜测型号。")
 
 

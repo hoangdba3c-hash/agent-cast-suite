@@ -82,6 +82,118 @@ def remote_config_path(config_file: str) -> str:
     return os.path.join(os.path.dirname(config_file), "remote.json")
 
 
+def models_cache_path(config_file: str) -> str:
+    return os.path.join(os.path.dirname(config_file), "models-cache.json")
+
+
+def load_models_cache(config_file: str) -> dict[str, Any]:
+    path = models_cache_path(config_file)
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_models_cache_entry(config_file: str, member: str, entry: dict[str, Any]) -> None:
+    cache = load_models_cache(config_file)
+    cache[member] = {**entry, "updated_at": time.time()}
+    try:
+        write_json_atomic_retry(models_cache_path(config_file), cache)
+    except OSError:
+        pass
+
+
+def read_codex_default_model() -> tuple[str, str]:
+    path = os.path.expanduser("~/.codex/config.toml")
+    if not os.path.isfile(path):
+        return "", ""
+    try:
+        text = open(path, encoding="utf-8", errors="replace").read(32768)
+    except OSError:
+        return "", ""
+    m = re.search(r'^\s*model\s*=\s*["\']([^"\']+)["\']', text, re.M)
+    e = re.search(r'^\s*model_reasoning_effort\s*=\s*["\']([^"\']+)["\']', text, re.M)
+    return (m.group(1).strip() if m else ""), (e.group(1).strip() if e else "")
+
+
+VALID_EFFORT_VALUES: frozenset[str] = frozenset({"", "default", "none", "low", "medium", "high", "xhigh", "max"})
+
+
+def update_member_model_config(
+    config_file: str,
+    member: str,
+    *,
+    scene: str = "",
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+) -> dict[str, Any]:
+    if not os.path.isfile(config_file):
+        return {"ok": False, "error": f"配置文件不存在：{config_file}"}
+    try:
+        with open(config_file, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError) as err:
+        return {"ok": False, "error": f"读取配置失败：{err}"}
+    if not isinstance(cfg, dict) or member not in (cfg.get("members") or {}):
+        return {"ok": False, "error": f"找不到成员 {member}"}
+    if effort is not None and effort.strip() not in VALID_EFFORT_VALUES:
+        return {"ok": False, "error": f"无效的思考强度：{effort}"}
+
+    clean_scene = (scene or "").strip()
+    if not clean_scene or clean_scene == "global":
+        m_obj = cfg["members"][member]
+        if model is not None:
+            mv = model.strip()
+            if not mv or mv == "default":
+                m_obj.pop("model", None)
+            else:
+                m_obj["model"] = mv
+        if effort is not None:
+            ev = effort.strip()
+            if not ev or ev == "default":
+                m_obj.pop("effort", None)
+            else:
+                m_obj["effort"] = ev
+    else:
+        scenes = cfg.setdefault("scenes", {})
+        s_entry = scenes.setdefault(clean_scene, {})
+        own = s_entry.setdefault("set", {}).setdefault(member, {})
+        if model is not None:
+            mv = model.strip()
+            if not mv or mv == "default":
+                own.pop("model", None)
+            else:
+                own["model"] = mv
+        if effort is not None:
+            ev = effort.strip()
+            if not ev or ev == "default":
+                own.pop("effort", None)
+            else:
+                own["effort"] = ev
+        if not own:
+            s_entry["set"].pop(member, None)
+        if not s_entry.get("set"):
+            s_entry.pop("set", None)
+        if not s_entry:
+            scenes.pop(clean_scene, None)
+
+    try:
+        write_json_atomic_retry(config_file, cfg)
+    except OSError as err:
+        return {"ok": False, "error": f"保存配置失败：{err}"}
+    return {
+        "ok": True,
+        "member": member,
+        "scene": clean_scene or "global",
+        "member_config": cfg["members"][member],
+        "scenes": cfg.get("scenes") or {},
+    }
+
+
 def load_remote_config(config_file: str) -> dict[str, Any]:
     env_url = os.environ.get("AGENT_CAST_REMOTE_URL", "").strip().rstrip("/")
     env_tok = os.environ.get("AGENT_CAST_REMOTE_TOKEN", "").strip()
@@ -540,7 +652,16 @@ class RunTracker:
             "tool_count": 0,
             "thought_chars": 0,
             "output_chars": 0,
-            "usage": {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "cost_usd": None},
+            "active_tool": None,
+            "stage": "starting",
+            "usage": {
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": None,
+            },
             "changed_files": [],
             "plan": [],
             "log_path": log_path,
@@ -676,13 +797,20 @@ class RunTracker:
                 self.meta["session"] = session_id
                 self._flush_meta_locked(force=True)
 
-    def set_model_info(self, model: str) -> None:
-        if not model:
-            return
+    def set_model_info(self, model: str = "", effort: str = "") -> None:
+        changed = False
         with self._lock:
-            if not self.meta.get("model"):
+            if model and self.meta.get("model") != model:
                 self.meta["model"] = model
+                changed = True
+            if effort and self.meta.get("effort") != effort:
+                self.meta["effort"] = effort
+                changed = True
+            if changed:
+                self.meta["updated_at"] = time.time()
                 self._flush_meta_locked(force=True)
+                if self._remote_pusher is not None:
+                    self._remote_pusher.enqueue(self.meta)
 
     def emit(
         self,
@@ -728,11 +856,13 @@ class RunTracker:
             prev_status = self.meta.get("status")
             if kind == "thought":
                 self.meta["status"] = "thinking"
+                self.meta["stage"] = "thinking"
                 self.meta["phase"] = "深度思考中…"
                 if prev_status != "thinking":
                     announce = f"{self.meta['short']} 正在思考…"
             else:
                 self.meta["status"] = "writing"
+                self.meta["stage"] = "writing"
                 self.meta["phase"] = "正在生成回复…"
                 if prev_status != "writing":
                     announce = f"{self.meta['short']} 正在输出回复…"
@@ -786,8 +916,16 @@ class RunTracker:
             self._flush_chunks_locked()
             self._flush_stderr_locked()
             self.meta["status"] = "tool"
+            self.meta["stage"] = "tool"
             self.meta["phase"] = _truncate(phase, 160)
             self.meta["tool_count"] = int(self.meta.get("tool_count", 0)) + 1
+            self.meta["active_tool"] = {
+                "tool_id": tool_id,
+                "name": label,
+                "kind": kind or "tool",
+                "summary": short_in,
+                "started_at": time.time(),
+            }
             self._append_event_locked(
                 "tool_start",
                 title=label,
@@ -827,6 +965,7 @@ class RunTracker:
             self._flush_chunks_locked()
             self._flush_stderr_locked()
             self.meta["status"] = "running"
+            self.meta["active_tool"] = None
             self.meta["phase"] = _truncate(f"{label} {badge}", 160)
             self._append_event_locked(
                 "tool_end",
@@ -903,24 +1042,39 @@ class RunTracker:
         input_tokens: int = 0,
         cached_input_tokens: int = 0,
         output_tokens: int = 0,
+        thinking_tokens: int = 0,
+        total_tokens: int = 0,
         cost_usd: Optional[float] = None,
+        accumulate: bool = False,
     ) -> None:
         with self._lock:
             usage = self.meta.get("usage") or {}
-            if input_tokens:
-                usage["input_tokens"] = max(int(usage.get("input_tokens") or 0), int(input_tokens))
-            if cached_input_tokens:
-                usage["cached_input_tokens"] = max(int(usage.get("cached_input_tokens") or 0), int(cached_input_tokens))
-            if output_tokens:
-                usage["output_tokens"] = max(int(usage.get("output_tokens") or 0), int(output_tokens))
+            def _merge(key: str, val: int) -> None:
+                if not val:
+                    return
+                prev = int(usage.get(key) or 0)
+                usage[key] = (prev + int(val)) if accumulate else max(prev, int(val))
+            _merge("input_tokens", input_tokens)
+            _merge("cached_input_tokens", cached_input_tokens)
+            _merge("output_tokens", output_tokens)
+            _merge("thinking_tokens", thinking_tokens)
+            computed_total = int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0)
+            if total_tokens:
+                _merge("total_tokens", total_tokens)
+            else:
+                usage["total_tokens"] = max(int(usage.get("total_tokens") or 0), computed_total)
             if cost_usd is not None:
                 usage["cost_usd"] = float(cost_usd)
             self.meta["usage"] = usage
             parts = []
+            if usage.get("total_tokens"):
+                parts.append(f"总计 {usage['total_tokens']:,}")
             if usage.get("input_tokens"):
                 parts.append(f"输入 {usage['input_tokens']:,}")
             if usage.get("cached_input_tokens"):
                 parts.append(f"缓存 {usage['cached_input_tokens']:,}")
+            if usage.get("thinking_tokens"):
+                parts.append(f"思考 {usage['thinking_tokens']:,}")
             if usage.get("output_tokens"):
                 parts.append(f"输出 {usage['output_tokens']:,}")
             if usage.get("cost_usd") is not None:
@@ -982,6 +1136,8 @@ class RunTracker:
             self._flush_stderr_locked()
             now = time.time()
             self.meta["status"] = status
+            self.meta["stage"] = "done"
+            self.meta["active_tool"] = None
             self.meta["finished_at"] = now
             self.meta["updated_at"] = now
             self.meta["child_pid"] = None
@@ -1076,6 +1232,8 @@ class CodexStreamParser:
                     input_tokens=int(usage.get("input_tokens") or 0),
                     cached_input_tokens=int(usage.get("cached_input_tokens") or 0),
                     output_tokens=int(usage.get("output_tokens") or 0),
+                    thinking_tokens=int(usage.get("reasoning_tokens") or usage.get("thinking_tokens") or 0),
+                    accumulate=True,
                 )
             return
         if ev_type in ("turn.failed", "error"):
@@ -1219,6 +1377,18 @@ class ClaudeStreamParser:
 
         if ev_type == "assistant":
             msg = obj.get("message") or {}
+            if isinstance(msg, dict):
+                m_name = str(msg.get("model") or "")
+                if m_name and self.tracker:
+                    self.tracker.set_model_info(m_name)
+                m_usage = msg.get("usage")
+                if isinstance(m_usage, dict) and self.tracker:
+                    self.tracker.emit_usage(
+                        input_tokens=int(m_usage.get("input_tokens") or 0),
+                        cached_input_tokens=int(m_usage.get("cache_read_input_tokens") or 0),
+                        output_tokens=int(m_usage.get("output_tokens") or 0),
+                        accumulate=True,
+                    )
             content = msg.get("content") if isinstance(msg, dict) else []
             if isinstance(content, list):
                 for block in content:
@@ -1393,14 +1563,25 @@ class AgyStreamParser:
             return
 
         if ev_type in ("result", "final", "done", "complete"):
-            self.result_data = obj
-            usage = obj.get("usage")
+            inner = obj.get("result") if isinstance(obj.get("result"), dict) else obj
+            self.result_data = inner
+            cid2 = str(inner.get("conversation_id") or inner.get("session_id") or "")
+            if cid2:
+                self.session_id = cid2
+                if self.tracker:
+                    self.tracker.set_session(cid2)
+            model2 = str(inner.get("model") or obj.get("model") or "")
+            if model2 and self.tracker:
+                self.tracker.set_model_info(model2)
+            usage = inner.get("usage") or obj.get("usage")
             if isinstance(usage, dict) and self.tracker:
                 self.tracker.emit_usage(
                     input_tokens=int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0),
-                    cached_input_tokens=int(usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens") or 0),
+                    cached_input_tokens=int(usage.get("cache_read_tokens") or usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens") or 0),
                     output_tokens=int(usage.get("output_tokens") or usage.get("completion_tokens") or 0),
-                    cost_usd=obj.get("total_cost_usd"),
+                    thinking_tokens=int(usage.get("thinking_tokens") or usage.get("reasoning_tokens") or 0),
+                    total_tokens=int(usage.get("total_tokens") or 0),
+                    cost_usd=inner.get("total_cost_usd") if inner.get("total_cost_usd") is not None else obj.get("total_cost_usd"),
                 )
             return
 

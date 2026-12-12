@@ -35,6 +35,15 @@ VERSION = "0.3.0"
 MAX_POST_BYTES = 2_000_000
 
 
+DEFAULT_SCENES: list[dict[str, str]] = [
+    {"id": "plan", "name": "独立出方案"},
+    {"id": "check", "name": "看方案"},
+    {"id": "work", "name": "派活"},
+    {"id": "review", "name": "审改动"},
+    {"id": "ask", "name": "随便问"},
+]
+
+
 def _read_config_members(config_file: str) -> list[dict[str, Any]]:
     if not os.path.isfile(config_file):
         return []
@@ -43,17 +52,30 @@ def _read_config_members(config_file: str) -> list[dict[str, Any]]:
             raw = json.load(f)
         members = raw.get("members") or {}
         tested = raw.get("tested") or {}
+        cache = cast_monitor.load_models_cache(config_file)
+        codex_def_m, codex_def_e = cast_monitor.read_codex_default_model()
         out: list[dict[str, Any]] = []
         for name, m in members.items():
             if not isinstance(m, dict):
                 continue
             t = tested.get(name) or {}
+            c = cache.get(name) or {}
+            kind = str(m.get("kind") or "")
+            det_m = str(c.get("current_model") or (codex_def_m if kind == "codex" else "") or "")
+            det_e = str(c.get("current_effort") or (codex_def_e if kind == "codex" else "") or "")
             out.append(
                 {
                     "id": name,
                     "short": m.get("short") or name,
                     "label": m.get("label") or name,
-                    "kind": m.get("kind") or "",
+                    "kind": kind,
+                    "model": m.get("model") or "",
+                    "effort": m.get("effort") or "",
+                    "detected_model": det_m,
+                    "detected_effort": det_e,
+                    "cached_models": c.get("models") or [],
+                    "cached_efforts": c.get("efforts") or ["low", "medium", "high", "xhigh"],
+                    "cache_updated_at": c.get("updated_at"),
                     "answers": t.get("answers"),
                     "writes": t.get("writes"),
                     "why": t.get("why") or "",
@@ -62,6 +84,54 @@ def _read_config_members(config_file: str) -> list[dict[str, Any]]:
         return out
     except (OSError, ValueError):
         return []
+
+
+def _read_full_config(config_file: str) -> dict[str, Any]:
+    scenes: dict[str, Any] = {}
+    if os.path.isfile(config_file):
+        try:
+            with open(config_file, encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and isinstance(raw.get("scenes"), dict):
+                scenes = raw["scenes"]
+        except (OSError, ValueError):
+            pass
+    return {
+        "ok": True,
+        "members": _read_config_members(config_file),
+        "scenes": scenes,
+        "scene_list": DEFAULT_SCENES,
+    }
+
+
+def _probe_models_via_cast(config_file: str, member: str) -> dict[str, Any]:
+    cast_py = os.path.join(HERE, "cast.py")
+    if not os.path.isfile(cast_py):
+        return {"ok": False, "error": "找不到 cast.py"}
+    env = dict(os.environ)
+    env["AGENT_CAST_CONFIG"] = config_file
+    try:
+        proc = subprocess.run(
+            [sys.executable, cast_py, "models", member, "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=50,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": f"探测 {member} 可用模型超时（50秒）"}
+    except OSError as err:
+        return {"ok": False, "error": str(err)}
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip()[-300:] or f"退出码 {proc.returncode}"
+        return {"ok": False, "error": err_msg}
+    try:
+        data = json.loads(proc.stdout)
+        return {"ok": True, **data}
+    except ValueError:
+        return {"ok": False, "error": "解析模型列表输出失败"}
 
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -365,6 +435,10 @@ def make_handler(
                 )
                 return
 
+            if path == "/api/config":
+                self._send_json(200, _read_full_config(config_file))
+                return
+
             if path == "/api/stream":
                 self._handle_sse(qs)
                 return
@@ -450,6 +524,43 @@ def make_handler(
             if not _is_origin_allowed(self.headers, bind_host):
                 self._send_json(403, {"ok": False, "error": "Forbidden origin"})
                 return
+
+            if path == "/api/config/model":
+                try:
+                    body = self._read_json_body()
+                except ValueError as err:
+                    self._send_json(400, {"ok": False, "error": str(err)})
+                    return
+                res = cast_monitor.update_member_model_config(
+                    config_file,
+                    str(body.get("member") or ""),
+                    scene=str(body.get("scene") or "global"),
+                    model=body.get("model") if "model" in body else None,
+                    effort=body.get("effort") if "effort" in body else None,
+                )
+                if res.get("ok"):
+                    self._send_json(200, {**res, "config": _read_full_config(config_file)})
+                else:
+                    self._send_json(400, res)
+                return
+
+            if path == "/api/models/probe":
+                try:
+                    body = self._read_json_body()
+                except ValueError as err:
+                    self._send_json(400, {"ok": False, "error": str(err)})
+                    return
+                member = str(body.get("member") or "").strip()
+                if not member:
+                    self._send_json(400, {"ok": False, "error": "缺少 member 参数"})
+                    return
+                res = _probe_models_via_cast(config_file, member)
+                if res.get("ok"):
+                    self._send_json(200, {**res, "config": _read_full_config(config_file)})
+                else:
+                    self._send_json(400, res)
+                return
+
             length = int(self.headers.get("Content-Length") or "0")
             if length > 0:
                 try:
@@ -990,6 +1101,48 @@ button { font: inherit; color: inherit; cursor: pointer; background: none; borde
 }
 .proj-row:last-child { border-bottom: none; }
 .proj-row:hover { background: var(--accent-soft); }
+.stepper { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 2px; }
+.step-item {
+  background: var(--bg-3); border: 1px solid var(--border); border-radius: 8px;
+  padding: 5px 8px; font-size: 11px; color: var(--text-3);
+  display: flex; align-items: center; gap: 5px; justify-content: center;
+}
+.step-item.done { border-color: rgba(52,211,153,0.4); color: var(--green); background: var(--green-soft); }
+.step-item.curr { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 700; }
+.step-item.err { border-color: var(--red); color: var(--red); background: var(--red-soft); font-weight: 700; }
+.active-tool-bar {
+  padding: 8px 12px; border-radius: 9px; background: var(--accent-soft);
+  border: 1px solid rgba(96,165,250,0.4); color: var(--text); font-size: 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.tok-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px;
+}
+.tok-box {
+  background: var(--bg-3); border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 10px; display: flex; flex-direction: column; gap: 1px;
+}
+.tok-box .tl { font-size: 10.5px; color: var(--text-3); }
+.tok-box .tv { font-size: 13.5px; font-weight: 700; font-family: var(--mono); color: var(--text); }
+.prog-track { height: 6px; border-radius: 999px; background: var(--bg); overflow: hidden; margin-top: 4px; }
+.prog-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width .3s; }
+.model-card {
+  background: var(--bg-2); border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+}
+.form-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.inp, .sel {
+  background: var(--bg-3); color: var(--text); border: 1px solid var(--border-strong);
+  border-radius: 8px; padding: 6px 10px; font-size: 12px; outline: none;
+}
+.inp:focus, .sel:focus { border-color: var(--accent); }
+.eff-group { display: flex; gap: 4px; flex-wrap: wrap; }
+.eff-btn {
+  padding: 4px 9px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--bg-3); color: var(--text-2); font-size: 11.5px;
+}
+.eff-btn.active { background: var(--purple-soft); border-color: var(--purple); color: var(--purple); font-weight: 700; }
+.model-chips { display: flex; gap: 5px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -1006,7 +1159,10 @@ button { font: inherit; color: inherit; cursor: pointer; background: none; borde
       <span id="activeCountPill" class="badge">0 运行中</span>
     </div>
     <div class="side-controls">
-      <button class="btn primary" id="btnOverview" style="width:100%;justify-content:center">📊 协作总览（全部 Agent）</button>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+        <button class="btn primary" id="btnOverview" style="justify-content:center">📊 协作总览</button>
+        <button class="btn" id="btnModels" style="justify-content:center">⚙️ 模型配置</button>
+      </div>
       <div class="filter-row" id="runFilters">
         <button class="chip active" data-rf="all">全部</button>
         <button class="chip" data-rf="active">运行中</button>
@@ -1036,6 +1192,7 @@ button { font: inherit; color: inherit; cursor: pointer; background: none; borde
     </div>
 
     <div class="ov-wrap" id="overviewWrap" style="display:none"></div>
+    <div class="ov-wrap" id="modelsWrap" style="display:none"></div>
 
     <div id="detailWrap" style="display:none;flex-direction:column;height:100%;min-height:0">
       <header class="hero" id="heroCard"></header>
@@ -1072,6 +1229,11 @@ const params = new URLSearchParams(location.search);
 const state = {
   runs: [],
   members: [],
+  configData: null,
+  modelSceneSel: {},
+  modelDraft: {},
+  effortDraft: {},
+  probingMember: '',
   viewMode: params.get('run') ? 'detail' : 'overview',
   selectedId: params.get('run') || '',
   runFilter: 'all',
@@ -1148,6 +1310,38 @@ function liveIdle(meta) {
   return last ? Math.max(0, Date.now() / 1000 - last) : 0;
 }
 
+function fmtTok(n) {
+  const v = Number(n || 0);
+  if (v >= 1000000) return (v / 1000000).toFixed(2) + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 'k';
+  return String(v);
+}
+
+function getRunTokens(meta) {
+  const u = (meta && meta.usage) || {};
+  const inp = Number(u.input_tokens || 0);
+  const cache = Number(u.cached_input_tokens || 0);
+  const out = Number(u.output_tokens || 0);
+  const think = Number(u.thinking_tokens || 0);
+  const total = Number(u.total_tokens || 0) || (inp + out);
+  const est = Math.round(((meta && meta.thought_chars) || 0) / 3.2 + ((meta && meta.output_chars) || 0) / 3.2);
+  return { inp, cache, out, think, total, cost: u.cost_usd, est, hasReal: total > 0 || inp > 0 || out > 0 || cache > 0 };
+}
+
+function stageIndex(m) {
+  if (!m) return 0;
+  if (!m.active) return 4;
+  const st = m.status || '';
+  if (st === 'starting') return 0;
+  if (st === 'thinking') return 1;
+  if (st === 'tool') return 2;
+  if (st === 'writing') return 3;
+  if ((m.output_chars || 0) > 0) return 3;
+  if ((m.tool_count || 0) > 0) return 2;
+  if ((m.thought_chars || 0) > 0) return 1;
+  return 1;
+}
+
 function renderRunList() {
   const activeCount = state.runs.filter((r) => r.active).length;
   const pill = $('activeCountPill');
@@ -1161,31 +1355,43 @@ function renderRunList() {
     return true;
   });
 
-  if (!state.runs.length) {
+  if ($('btnOverview')) $('btnOverview').className = state.viewMode === 'overview' ? 'btn primary' : 'btn';
+  if ($('btnModels')) $('btnModels').className = state.viewMode === 'models' ? 'btn primary' : 'btn';
+
+  if (state.viewMode === 'models') {
+    $('emptyState').style.display = 'none';
+    $('overviewWrap').style.display = 'none';
+    $('detailWrap').style.display = 'none';
+    $('modelsWrap').style.display = 'flex';
+    renderModelsPanel();
+  } else if (!state.runs.length) {
     $('runList').innerHTML = '<div style="padding:18px;text-align:center;color:var(--text-3)">暂无任务</div>';
     $('emptyState').style.display = 'block';
     $('overviewWrap').style.display = 'none';
+    $('modelsWrap').style.display = 'none';
     $('detailWrap').style.display = 'none';
     $('memberGrid').innerHTML = state.members.map((m) => `<span class="badge">${esc(m.short)} (${esc(m.id)})</span>`).join('');
     return;
-  }
-
-  $('emptyState').style.display = 'none';
-  if (state.viewMode === 'overview') {
-    $('overviewWrap').style.display = 'flex';
-    $('detailWrap').style.display = 'none';
-    renderOverview();
   } else {
-    $('overviewWrap').style.display = 'none';
-    $('detailWrap').style.display = 'flex';
+    $('emptyState').style.display = 'none';
+    $('modelsWrap').style.display = 'none';
+    if (state.viewMode === 'overview') {
+      $('overviewWrap').style.display = 'flex';
+      $('detailWrap').style.display = 'none';
+      renderOverview();
+    } else {
+      $('overviewWrap').style.display = 'none';
+      $('detailWrap').style.display = 'flex';
+    }
   }
-  if ($('btnOverview')) $('btnOverview').className = state.viewMode === 'overview' ? 'btn primary' : 'btn';
 
   $('runList').innerHTML = filtered.map((r) => {
     const [label, color, dotCls] = statusMeta(r.status);
     const sel = (state.viewMode === 'detail' && r.run_id === state.selectedId) ? ' selected' : '';
     const dur = fmtDur(liveElapsed(r));
     const caller = r.caller_label || r.caller || '主助手';
+    const tok = getRunTokens(r);
+    const tokTag = tok.hasReal ? `🪙 ${fmtTok(tok.total)}` : (tok.est > 0 ? `🪙 ~${fmtTok(tok.est)}` : '');
     return `<button class="run-card${sel}" data-id="${esc(r.run_id)}">
       <div class="run-top">
         <div class="run-who"><span class="dot ${dotCls}"></span><span>${esc(caller)} → ${esc(r.short || r.member)}</span></div>
@@ -1194,16 +1400,172 @@ function renderRunList() {
       <div class="run-phase">${esc(r.scene_name || r.scene)} · ${esc(r.phase || label)}</div>
       <div class="run-meta">
         <span class="badge ${color}">${esc(label)}</span>
-        <span class="badge">${r.remote ? '💻 ' + esc(r.host_name || '远程') : '🖥️ 本机'}</span>
-        <span>${r.tool_count || 0} 工具</span>
-        ${(r.changed_files && r.changed_files.length) ? `<span>${r.changed_files.length} 文件</span>` : ''}
-        <span>${fmtClock(r.started_at)}</span>
+        <span class="badge">🤖 ${esc(r.model || '默认模型')}</span>
+        ${r.effort ? `<span class="badge purple">🧠 ${esc(r.effort)}</span>` : ''}
+        ${tokTag ? `<span>${tokTag}</span>` : ''}
+        <span>🔧 ${r.tool_count || 0}</span>
       </div>
     </button>`;
   }).join('') || '<div style="padding:18px;text-align:center;color:var(--text-3)">该筛选下无记录</div>';
 
   $('runList').querySelectorAll('.run-card').forEach((btn) => {
     btn.onclick = () => selectRun(btn.dataset.id, false);
+  });
+}
+
+async function loadConfigData() {
+  try {
+    const res = await fetch('/api/config');
+    const data = await res.json();
+    if (data && data.ok) {
+      state.configData = data;
+      state.members = data.members || state.members;
+      if (state.viewMode === 'models') renderModelsPanel();
+    }
+  } catch (e) {}
+}
+
+function renderModelsPanel() {
+  const wrap = $('modelsWrap');
+  const cfg = state.configData;
+  if (!cfg) {
+    wrap.innerHTML = '<div class="model-card">正在加载成员与模型配置…</div>';
+    loadConfigData();
+    return;
+  }
+  const members = cfg.members || [];
+  const scenes = cfg.scenes || {};
+  const sceneList = cfg.scene_list || [];
+  const efforts = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+  if (!members.length) {
+    wrap.innerHTML = '<div class="model-card">尚未扫描到本机 AI 成员，请先运行 <code>cast.py setup</code>。</div>';
+    return;
+  }
+
+  wrap.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <div>
+        <h2 style="margin:0;font-size:16px">⚙️ 模型与思考强度管理</h2>
+        <div style="font-size:12px;color:var(--text-2);margin-top:2px">查看每个 Agent 当前与可用模型，支持按「全局默认」或「指定场景」即时切换模型与思考深度，下一次派发立即生效。</div>
+      </div>
+      <button class="btn sm" id="btnReloadCfg">↻ 刷新配置</button>
+    </div>
+    ${members.map((m) => {
+      const scope = state.modelSceneSel[m.id] || 'global';
+      const curOverride = scope === 'global' ? { model: m.model || '', effort: m.effort || '' } : ((scenes[scope] && scenes[scope].set && scenes[scope].set[m.id]) || { model: '', effort: '' });
+      const draftModel = state.modelDraft[m.id + ':' + scope] !== undefined ? state.modelDraft[m.id + ':' + scope] : (curOverride.model || '');
+      const draftEffort = state.effortDraft[m.id + ':' + scope] !== undefined ? state.effortDraft[m.id + ':' + scope] : (curOverride.effort || 'default');
+      const avail = m.cached_models || [];
+      const probing = state.probingMember === m.id;
+      const sceneTags = sceneList.map((s) => {
+        const ov = scenes[s.id] && scenes[s.id].set && scenes[s.id].set[m.id];
+        if (!ov || (!ov.model && !ov.effort)) return '';
+        return `<span class="badge blue">${esc(s.name)}: ${esc(ov.model || '默认')}${ov.effort ? ' / ' + esc(ov.effort) : ''}</span>`;
+      }).filter(Boolean).join('');
+
+      return `<div class="model-card" data-member="${esc(m.id)}">
+        <div class="run-top">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <b style="font-size:14px">${esc(m.short || m.id)}</b>
+            <span class="badge">${esc(m.id)} · ${esc(m.kind)}</span>
+            <span class="badge green">默认模型：${esc(m.model || m.detected_model || '工具自带默认')}</span>
+            <span class="badge purple">默认强度：${esc(m.effort || m.detected_effort || '默认')}</span>
+          </div>
+          <button class="btn sm" data-probe="${esc(m.id)}" ${probing ? 'disabled' : ''}>${probing ? '探测中…' : '🔍 探测可用模型'}</button>
+        </div>
+        ${sceneTags ? `<div class="form-row"><span style="font-size:11px;color:var(--text-3)">场景覆盖：</span>${sceneTags}</div>` : ''}
+        <div class="form-row">
+          <label style="font-size:12px;color:var(--text-2)">生效范围：</label>
+          <select class="sel" data-scope="${esc(m.id)}">
+            <option value="global"${scope === 'global' ? ' selected' : ''}>全局默认（所有场景）</option>
+            ${sceneList.map((s) => `<option value="${esc(s.id)}"${scope === s.id ? ' selected' : ''}>仅场景：${esc(s.name)} (${esc(s.id)})</option>`).join('')}
+          </select>
+          <label style="font-size:12px;color:var(--text-2)">模型名：</label>
+          <input class="inp" style="min-width:210px;flex:1" data-minput="${esc(m.id)}" value="${esc(draftModel)}" placeholder="留空或填 default 使用默认模型">
+          <button class="btn primary sm" data-save="${esc(m.id)}">💾 保存生效</button>
+        </div>
+        <div class="form-row">
+          <span style="font-size:12px;color:var(--text-2)">思考强度：</span>
+          <div class="eff-group">
+            ${efforts.map((ef) => `<button class="eff-btn${draftEffort === ef ? ' active' : ''}" data-ef-m="${esc(m.id)}" data-ef-v="${esc(ef)}">${ef === 'default' ? '默认' : esc(ef)}</button>`).join('')}
+          </div>
+        </div>
+        ${avail.length ? `<div style="display:flex;flex-direction:column;gap:5px"><span style="font-size:11px;color:var(--text-3)">已探测可用模型（点击填入）：</span><div class="model-chips">${avail.map((am) => `<button class="chip${draftModel === am ? ' active' : ''}" data-pick-m="${esc(m.id)}" data-pick-v="${esc(am)}">${esc(am)}</button>`).join('')}</div></div>` : `<div style="font-size:11px;color:var(--text-3)">点击右上角「🔍 探测可用模型」可获取该成员支持的具体模型清单，也可以直接手动输入模型名。</div>`}
+      </div>`;
+    }).join('')}
+  `;
+
+  if ($('btnReloadCfg')) $('btnReloadCfg').onclick = loadConfigData;
+  wrap.querySelectorAll('[data-scope]').forEach((sel) => {
+    sel.onchange = () => { state.modelSceneSel[sel.dataset.scope] = sel.value; renderModelsPanel(); };
+  });
+  wrap.querySelectorAll('[data-minput]').forEach((inp) => {
+    inp.oninput = () => {
+      const mid = inp.dataset.minput;
+      const scope = state.modelSceneSel[mid] || 'global';
+      state.modelDraft[mid + ':' + scope] = inp.value;
+    };
+  });
+  wrap.querySelectorAll('[data-ef-m]').forEach((btn) => {
+    btn.onclick = () => {
+      const mid = btn.dataset.efM;
+      const scope = state.modelSceneSel[mid] || 'global';
+      state.effortDraft[mid + ':' + scope] = btn.dataset.efV;
+      renderModelsPanel();
+    };
+  });
+  wrap.querySelectorAll('[data-pick-m]').forEach((btn) => {
+    btn.onclick = () => {
+      const mid = btn.dataset.pickM;
+      const scope = state.modelSceneSel[mid] || 'global';
+      state.modelDraft[mid + ':' + scope] = btn.dataset.pickV;
+      renderModelsPanel();
+    };
+  });
+  wrap.querySelectorAll('[data-probe]').forEach((btn) => {
+    btn.onclick = async () => {
+      const mid = btn.dataset.probe;
+      state.probingMember = mid;
+      renderModelsPanel();
+      try {
+        const res = await fetch('/api/models/probe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ member: mid }),
+        });
+        const data = await res.json();
+        if (data.ok && data.config) state.configData = data.config;
+        else alert(data.error || '探测失败');
+      } catch (e) { alert('探测失败：' + e.message); }
+      state.probingMember = '';
+      renderModelsPanel();
+    };
+  });
+  wrap.querySelectorAll('[data-save]').forEach((btn) => {
+    btn.onclick = async () => {
+      const mid = btn.dataset.save;
+      const scope = state.modelSceneSel[mid] || 'global';
+      const key = mid + ':' + scope;
+      const inp = wrap.querySelector(`[data-minput="${CSS.escape(mid)}"]`);
+      const modelVal = inp ? inp.value.trim() : (state.modelDraft[key] || '');
+      const effVal = state.effortDraft[key] !== undefined ? state.effortDraft[key] : 'default';
+      const res = await fetch('/api/config/model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ member: mid, scene: scope, model: modelVal || 'default', effort: effVal || 'default' }),
+      });
+      const data = await res.json();
+      if (data.ok && data.config) {
+        state.configData = data.config;
+        delete state.modelDraft[key];
+        delete state.effortDraft[key];
+        btn.textContent = '✓ 已保存';
+        setTimeout(() => renderModelsPanel(), 800);
+      } else {
+        alert(data.error || '保存失败');
+      }
+    };
   });
 }
 
@@ -1214,6 +1576,7 @@ function renderOverview() {
   const membersUsed = new Set(runs.map((r) => r.short || r.member));
   const totalTools = runs.reduce((a, r) => a + (r.tool_count || 0), 0);
   const totalFiles = runs.reduce((a, r) => a + ((r.changed_files && r.changed_files.length) || 0), 0);
+  const totalTokens = runs.reduce((a, r) => a + getRunTokens(r).total, 0);
 
   const byFolder = new Map();
   for (const r of runs) {
@@ -1289,6 +1652,7 @@ function renderOverview() {
       <div class="stat-card"><span class="lbl">参与 Agent</span><span class="val">${membersUsed.size}</span></div>
       <div class="stat-card"><span class="lbl">累计工具调用</span><span class="val">${totalTools}</span></div>
       <div class="stat-card"><span class="lbl">累计改动文件</span><span class="val">${totalFiles}</span></div>
+      <div class="stat-card"><span class="lbl">累计 Token</span><span class="val" style="color:var(--accent)">${fmtTok(totalTokens)}</span></div>
     </div>
     <div>
       <h3 class="ov-sec-title">⚡ 正在协作中的 Agent（${activeRuns.length}）</h3>
@@ -1319,12 +1683,29 @@ function renderHero() {
   const idle = liveIdle(m);
   const idleWarn = m.active && idle >= 120;
   const idleMild = m.active && idle >= 45 && idle < 120;
-  const usage = m.usage || {};
-  const tokParts = [];
-  if (usage.input_tokens) tokParts.push(`入 ${usage.input_tokens.toLocaleString()}`);
-  if (usage.cached_input_tokens) tokParts.push(`缓存 ${usage.cached_input_tokens.toLocaleString()}`);
-  if (usage.output_tokens) tokParts.push(`出 ${usage.output_tokens.toLocaleString()}`);
-  if (usage.cost_usd != null) tokParts.push(`$${Number(usage.cost_usd).toFixed(4)}`);
+  const tok = getRunTokens(m);
+  const sIdx = stageIndex(m);
+  const isErrEnd = !m.active && ['failed', 'timeout', 'cancelled'].includes(m.status);
+  const stages = ['1. 启动', '2. 思考分析', '3. 工具执行', '4. 生成回复', isErrEnd ? '5. 异常结束' : '5. 完成'];
+  const stepperHtml = `<div class="stepper">${stages.map((lbl, i) => {
+    let cls = 'step-item';
+    if (i < sIdx) cls += ' done';
+    else if (i === sIdx) cls += isErrEnd ? ' err' : (m.active ? ' curr' : ' done');
+    return `<div class="${cls}">${i < sIdx ? '✓ ' : ''}${lbl}</div>`;
+  }).join('')}</div>`;
+
+  const activeToolHtml = (m.active && m.active_tool)
+    ? `<div class="active-tool-bar"><div>🔧 <b>当前正在执行：${esc(m.active_tool.name)}</b> ${m.active_tool.summary ? '— ' + esc(m.active_tool.summary) : ''}</div><span class="run-time">已执行 ${fmtDur(Math.max(0, Date.now() / 1000 - (m.active_tool.started_at || Date.now() / 1000)))}</span></div>`
+    : '';
+
+  const tokenGridHtml = `<div class="tok-grid">
+    <div class="tok-box"><span class="tl">总 Token</span><span class="tv">${tok.hasReal ? fmtTok(tok.total) : (tok.est > 0 ? '~' + fmtTok(tok.est) + ' 估' : '待上报')}</span></div>
+    <div class="tok-box"><span class="tl">输入 Input</span><span class="tv">${tok.inp ? tok.inp.toLocaleString() : '-'}</span></div>
+    <div class="tok-box"><span class="tl">缓存读取 Cache</span><span class="tv">${tok.cache ? tok.cache.toLocaleString() : '-'}</span></div>
+    <div class="tok-box"><span class="tl">思考 Thinking</span><span class="tv">${tok.think ? tok.think.toLocaleString() : (m.thought_chars ? '~' + fmtTok(Math.round(m.thought_chars / 3.2)) + ' 估' : '-')}</span></div>
+    <div class="tok-box"><span class="tl">输出 Output</span><span class="tv">${tok.out ? tok.out.toLocaleString() : (m.output_chars ? '~' + fmtTok(Math.round(m.output_chars / 3.2)) + ' 估' : '-')}</span></div>
+    ${tok.cost != null ? `<div class="tok-box"><span class="tl">估算费用</span><span class="tv">$${Number(tok.cost).toFixed(4)}</span></div>` : ''}
+  </div>`;
 
   const cancelBtn = m.active
     ? (state.confirmCancelId === m.run_id
@@ -1334,7 +1715,9 @@ function renderHero() {
 
   let planHtml = '';
   if (m.plan && m.plan.length) {
-    planHtml = `<div class="plan-strip"><div style="font-size:11px;font-weight:700;color:var(--text-2)">执行计划</div>` +
+    const doneCnt = m.plan.filter((p) => p.status === 'completed' || p.status === 'done').length;
+    const pct = Math.round((doneCnt / m.plan.length) * 100);
+    planHtml = `<div class="plan-strip"><div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--text-2)"><span>执行计划进度</span><span>${doneCnt} / ${m.plan.length} (${pct}%)</span></div><div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>` +
       m.plan.map((p) => {
         const icon = (p.status === 'completed' || p.status === 'done') ? '✅' : (p.status === 'in_progress' ? '🔄' : '⬜');
         return `<div class="plan-item"><span>${icon}</span><span>${esc(p.content)}</span></div>`;
@@ -1348,27 +1731,30 @@ function renderHero() {
           <span class="dot ${dotCls}"></span>
           <h1>${esc(m.caller_label || m.caller || '主助手')} → ${esc(m.short || m.member)} · ${esc(m.scene_name || m.scene)}</h1>
           <span class="badge ${stColor}">${esc(stLabel)}</span>
-          <span class="badge">${m.remote ? '💻 远程推送 · ' + esc(m.host_name || 'PC') : '🖥️ 本机直跑'}</span>
+          <span class="badge blue">🤖 ${esc(m.model || '默认模型')}</span>
+          <span class="badge purple">🧠 强度：${esc(m.effort || '默认')}</span>
+          <span class="badge">${m.remote ? '💻 ' + esc(m.host_name || '远程') : '🖥️ 本机'}</span>
           <span class="badge">${m.write ? '可改目录' : '只看不改'}</span>
-          ${m.model ? `<span class="badge">${esc(m.model)}</span>` : ''}
-          ${m.effort ? `<span class="badge">深度 ${esc(m.effort)}</span>` : ''}
         </div>
         <div class="hero-phase" style="margin-top:4px">${esc(m.phase || '')}</div>
         <div class="hero-sub">目录：${esc(m.folder || '')}${m.session ? ` ｜ 会话：${esc(m.session)}` : ''}</div>
       </div>
       <div class="hero-actions">
+        <button class="btn" id="btnSwitchModel">⚙️ 切换模型</button>
         <button class="btn" id="btnToggleTask">${state.showTask ? '隐藏任务' : '查看任务'}</button>
         ${cancelBtn}
       </div>
     </div>
+    ${stepperHtml}
+    ${activeToolHtml}
     <div class="kpi-bar">
       <div class="kpi">已用时 <b id="heroElapsed">${fmtDur(elapsed)}</b></div>
       ${m.active ? `<div class="kpi" style="${idleWarn ? 'border-color:var(--red);color:var(--red)' : (idleMild ? 'border-color:var(--amber);color:var(--amber)' : '')}">最近活动 <b id="heroIdle">${fmtDur(idle)}前</b></div>` : ''}
       <div class="kpi">工具调用 <b>${m.tool_count || 0}</b></div>
       <div class="kpi">改动文件 <b>${(m.changed_files || []).length}</b></div>
       <div class="kpi">事件 <b>${m.event_count || state.events.length}</b></div>
-      ${tokParts.length ? `<div class="kpi">用量 <b>${esc(tokParts.join(' · '))}</b></div>` : ''}
     </div>
+    ${tokenGridHtml}
     ${idleWarn ? `<div class="stall-banner">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待 API 响应，或子进程已卡住；你可以查看「原始日志」确认，或点击「停止任务」。</div>` : ''}
     ${m.error ? `<div class="err-banner">错误：${esc(m.error)}</div>` : ''}
     ${(m.problems && m.problems.length) ? `<div class="stall-banner">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}
@@ -1379,6 +1765,7 @@ function renderHero() {
   $('cntEvents').textContent = state.events.length;
   $('cntFiles').textContent = (m.changed_files || []).length;
 
+  $('btnSwitchModel').onclick = () => { state.viewMode = 'models'; loadConfigData(); renderRunList(); };
   $('btnToggleTask').onclick = () => { state.showTask = !state.showTask; renderHero(); };
   if ($('btnCancel')) $('btnCancel').onclick = () => { state.confirmCancelId = m.run_id; renderHero(); };
   if ($('btnAbortCancel')) $('btnAbortCancel').onclick = () => { state.confirmCancelId = ''; renderHero(); };
@@ -1594,6 +1981,13 @@ if ($('btnOverview')) {
     const u = new URL(location.href);
     u.searchParams.delete('run');
     history.replaceState(null, '', u.toString());
+    renderRunList();
+  };
+}
+if ($('btnModels')) {
+  $('btnModels').onclick = () => {
+    state.viewMode = 'models';
+    loadConfigData();
     renderRunList();
   };
 }

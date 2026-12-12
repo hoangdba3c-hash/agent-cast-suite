@@ -11,6 +11,7 @@ const els = {
   pollDot: $('pollDot'),
   activePill: $('activePill'),
   btnOverview: $('btnOverview'),
+  btnModels: $('btnModels'),
   btnCite: $('btnCite'),
   btnWebUi: $('btnWebUi'),
   btnRefresh: $('btnRefresh'),
@@ -23,6 +24,7 @@ const els = {
   emptyState: $('emptyState'),
   memberChips: $('memberChips'),
   overviewPane: $('overviewPane'),
+  modelsPane: $('modelsPane'),
   detailBody: $('detailBody'),
   heroCard: $('heroCard'),
   tabBtns: $('tabBtns'),
@@ -41,6 +43,11 @@ const state = {
   capabilities: {},
   runs: [],
   members: [],
+  configData: null,
+  modelSceneSel: {},
+  modelDraft: {},
+  effortDraft: {},
+  probingMember: '',
   viewMode: 'overview',
   selectedId: '',
   manualSelection: false,
@@ -158,6 +165,37 @@ function renderPendingBanner() {
   els.pendingBanner.style.display = 'block'
 }
 
+function fmtTok(n) {
+  const v = Number(n || 0)
+  if (v >= 1000000) return (v / 1000000).toFixed(2) + 'M'
+  if (v >= 1000) return (v / 1000).toFixed(1) + 'k'
+  return String(v)
+}
+
+function getRunTokens(meta) {
+  const u = (meta && meta.usage) || {}
+  const inp = Number(u.input_tokens || 0)
+  const cache = Number(u.cached_input_tokens || 0)
+  const out = Number(u.output_tokens || 0)
+  const think = Number(u.thinking_tokens || 0)
+  const total = Number(u.total_tokens || 0) || (inp + out)
+  const est = Math.round(((meta && meta.thought_chars) || 0) / 3.2 + ((meta && meta.output_chars) || 0) / 3.2)
+  return { inp, cache, out, think, total, cost: u.cost_usd, est, hasReal: total > 0 || inp > 0 || out > 0 || cache > 0 }
+}
+
+function stageIndex(m) {
+  if (!m) return 0
+  if (!m.active) return 4
+  const st = m.status || ''
+  if (st === 'starting') return 0
+  if (st === 'thinking') return 1
+  if (st === 'tool') return 2
+  if (st === 'writing') return 3
+  if ((m.output_chars || 0) > 0) return 3
+  if ((m.tool_count || 0) > 0) return 2
+  return 1
+}
+
 function renderRunList() {
   const activeCount = state.runs.filter((r) => r.active).length
   els.activePill.textContent = `${activeCount} 运行中`
@@ -170,28 +208,38 @@ function renderRunList() {
     return true
   })
 
-  if (!state.runs.length) {
+  els.btnOverview.className = state.viewMode === 'overview' ? 'btn sm primary' : 'btn sm'
+  els.btnModels.className = state.viewMode === 'models' ? 'btn sm primary' : 'btn sm'
+
+  if (state.viewMode === 'models') {
+    els.emptyState.style.display = 'none'
+    els.overviewPane.style.display = 'none'
+    els.detailBody.style.display = 'none'
+    els.modelsPane.style.display = 'flex'
+    renderModelsPane()
+  } else if (!state.runs.length) {
     els.runList.innerHTML = '<div style="padding:14px;text-align:center;color:var(--fg-3)">暂无任务</div>'
     els.runSelect.innerHTML = '<option value="">暂无任务记录</option>'
     els.emptyState.style.display = 'block'
     els.overviewPane.style.display = 'none'
+    els.modelsPane.style.display = 'none'
     els.detailBody.style.display = 'none'
     els.memberChips.innerHTML = state.members
       .map((m) => `<span class="badge">${esc(m.short)} (${esc(m.id)})</span>`)
       .join('')
     return
-  }
-
-  els.emptyState.style.display = 'none'
-  if (state.viewMode === 'overview') {
-    els.overviewPane.style.display = 'flex'
-    els.detailBody.style.display = 'none'
-    renderOverview()
   } else {
-    els.overviewPane.style.display = 'none'
-    els.detailBody.style.display = 'flex'
+    els.emptyState.style.display = 'none'
+    els.modelsPane.style.display = 'none'
+    if (state.viewMode === 'overview') {
+      els.overviewPane.style.display = 'flex'
+      els.detailBody.style.display = 'none'
+      renderOverview()
+    } else {
+      els.overviewPane.style.display = 'none'
+      els.detailBody.style.display = 'flex'
+    }
   }
-  els.btnOverview.className = state.viewMode === 'overview' ? 'btn sm primary' : 'btn sm'
 
   els.runList.innerHTML =
     filtered
@@ -199,6 +247,8 @@ function renderRunList() {
         const [label, color, dotCls] = statusMeta(r.status)
         const sel = state.viewMode === 'detail' && r.run_id === state.selectedId ? ' selected' : ''
         const caller = r.caller_label || r.caller || '主助手'
+        const tok = getRunTokens(r)
+        const tokTag = tok.hasReal ? `🪙 ${fmtTok(tok.total)}` : tok.est > 0 ? `🪙 ~${fmtTok(tok.est)}` : ''
         return `<button class="run-card${sel}" data-id="${esc(r.run_id)}">
           <div class="rc-top">
             <div class="rc-who"><span class="dot ${dotCls}"></span><span>${esc(caller)} → ${esc(r.short || r.member)}</span></div>
@@ -207,9 +257,10 @@ function renderRunList() {
           <div class="rc-phase">${esc(r.scene_name || r.scene)} · ${esc(r.phase || label)}</div>
           <div class="rc-meta">
             <span class="badge ${color}">${esc(label)}</span>
-            <span>${r.tool_count || 0} 工具</span>
-            ${(r.changed_files && r.changed_files.length) ? `<span>${r.changed_files.length} 文件</span>` : ''}
-            <span>${fmtClock(r.started_at)}</span>
+            <span class="badge">🤖 ${esc(r.model || '默认')}</span>
+            ${r.effort ? `<span class="badge purple">🧠 ${esc(r.effort)}</span>` : ''}
+            ${tokTag ? `<span>${tokTag}</span>` : ''}
+            <span>🔧 ${r.tool_count || 0}</span>
           </div>
         </button>`
       })
@@ -225,9 +276,145 @@ function renderRunList() {
       const prefix = r.active ? '● ' : '· '
       const caller = r.caller_label || r.caller || '主助手'
       const sel = r.run_id === state.selectedId ? ' selected' : ''
-      return `<option value="${esc(r.run_id)}"${sel}>${prefix}${esc(caller)} → ${esc(r.short || r.member)} · ${esc(r.scene_name || r.scene)} [${esc(label)}] (${fmtDur(liveElapsed(r))})</option>`
+      return `<option value="${esc(r.run_id)}"${sel}>${prefix}${esc(caller)} → ${esc(r.short || r.member)} [${esc(r.model || '默认')} · ${esc(label)}] (${fmtDur(liveElapsed(r))})</option>`
     })
     .join('')
+}
+
+async function loadConfigData() {
+  const res = await callServer('cast_app_get_config', {})
+  if (res?.ok) {
+    state.configData = res
+    if (Array.isArray(res.members)) state.members = res.members
+    if (state.viewMode === 'models') renderModelsPane()
+  }
+}
+
+function renderModelsPane() {
+  const cfg = state.configData
+  if (!cfg) {
+    els.modelsPane.innerHTML = '<div class="m-card">正在加载模型配置…</div>'
+    loadConfigData()
+    return
+  }
+  const members = cfg.members || []
+  const scenes = cfg.scenes || {}
+  const sceneList = cfg.scene_list || []
+  const efforts = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max']
+
+  els.modelsPane.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+      <b style="font-size:13px">⚙️ 模型与思考强度管理</b>
+      <button class="btn xs" id="btnReloadCfg">↻ 刷新</button>
+    </div>
+    ${members
+      .map((m) => {
+        const scope = state.modelSceneSel[m.id] || 'global'
+        const curOv =
+          scope === 'global'
+            ? { model: m.model || '', effort: m.effort || '' }
+            : (scenes[scope] && scenes[scope].set && scenes[scope].set[m.id]) || { model: '', effort: '' }
+        const key = m.id + ':' + scope
+        const draftModel = state.modelDraft[key] !== undefined ? state.modelDraft[key] : curOv.model || ''
+        const draftEffort = state.effortDraft[key] !== undefined ? state.effortDraft[key] : curOv.effort || 'default'
+        const avail = m.cached_models || []
+        const probing = state.probingMember === m.id
+        return `<div class="m-card">
+          <div class="rc-top">
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+              <b>${esc(m.short || m.id)}</b>
+              <span class="badge">${esc(m.id)}</span>
+              <span class="badge green">🤖 ${esc(m.model || m.detected_model || '默认')}</span>
+              <span class="badge purple">🧠 ${esc(m.effort || m.detected_effort || '默认')}</span>
+            </div>
+            <button class="btn xs" data-probe="${esc(m.id)}" ${probing ? 'disabled' : ''}>${probing ? '探测中…' : '🔍 探测模型'}</button>
+          </div>
+          <div class="m-row">
+            <select class="m-sel" data-scope="${esc(m.id)}">
+              <option value="global"${scope === 'global' ? ' selected' : ''}>全局默认</option>
+              ${sceneList.map((s) => `<option value="${esc(s.id)}"${scope === s.id ? ' selected' : ''}>场景：${esc(s.name)}</option>`).join('')}
+            </select>
+            <input class="m-inp" style="flex:1;min-width:130px" data-minput="${esc(m.id)}" value="${esc(draftModel)}" placeholder="模型名（留空默认）">
+            <button class="btn xs primary" data-save="${esc(m.id)}">💾 保存</button>
+          </div>
+          <div class="m-row">
+            <span style="font-size:11px;color:var(--fg-3)">强度：</span>
+            ${efforts.map((ef) => `<button class="eff-btn${draftEffort === ef ? ' active' : ''}" data-ef-m="${esc(m.id)}" data-ef-v="${esc(ef)}">${ef === 'default' ? '默认' : esc(ef)}</button>`).join('')}
+          </div>
+          ${avail.length ? `<div class="m-row">${avail.map((am) => `<button class="chip${draftModel === am ? ' active' : ''}" data-pick-m="${esc(m.id)}" data-pick-v="${esc(am)}">${esc(am)}</button>`).join('')}</div>` : '<div style="font-size:11px;color:var(--fg-3)">点「🔍 探测模型」获取可选模型列表，或直接输入模型名。</div>'}
+        </div>`
+      })
+      .join('')}
+  `
+
+  if ($('btnReloadCfg')) $('btnReloadCfg').onclick = loadConfigData
+  els.modelsPane.querySelectorAll('[data-scope]').forEach((sel) => {
+    sel.onchange = () => {
+      state.modelSceneSel[sel.dataset.scope] = sel.value
+      renderModelsPane()
+    }
+  })
+  els.modelsPane.querySelectorAll('[data-minput]').forEach((inp) => {
+    inp.oninput = () => {
+      const mid = inp.dataset.minput
+      state.modelDraft[mid + ':' + (state.modelSceneSel[mid] || 'global')] = inp.value
+    }
+  })
+  els.modelsPane.querySelectorAll('[data-ef-m]').forEach((btn) => {
+    btn.onclick = () => {
+      const mid = btn.dataset.efM
+      state.effortDraft[mid + ':' + (state.modelSceneSel[mid] || 'global')] = btn.dataset.efV
+      renderModelsPane()
+    }
+  })
+  els.modelsPane.querySelectorAll('[data-pick-m]').forEach((btn) => {
+    btn.onclick = () => {
+      const mid = btn.dataset.pickM
+      state.modelDraft[mid + ':' + (state.modelSceneSel[mid] || 'global')] = btn.dataset.pickV
+      renderModelsPane()
+    }
+  })
+  els.modelsPane.querySelectorAll('[data-probe]').forEach((btn) => {
+    btn.onclick = async () => {
+      const mid = btn.dataset.probe
+      state.probingMember = mid
+      renderModelsPane()
+      const res = await callServer('cast_app_probe_models', { member: mid })
+      state.probingMember = ''
+      if (res?.ok && res.config) {
+        state.configData = res.config
+        showToast(`已探测 ${(res.models || []).length} 个可用模型`)
+      } else {
+        showToast(res?.error || '探测失败')
+      }
+      renderModelsPane()
+    }
+  })
+  els.modelsPane.querySelectorAll('[data-save]').forEach((btn) => {
+    btn.onclick = async () => {
+      const mid = btn.dataset.save
+      const scope = state.modelSceneSel[mid] || 'global'
+      const key = mid + ':' + scope
+      const inp = els.modelsPane.querySelector(`[data-minput="${CSS.escape(mid)}"]`)
+      const modelVal = inp ? inp.value.trim() : state.modelDraft[key] || ''
+      const effVal = state.effortDraft[key] !== undefined ? state.effortDraft[key] : 'default'
+      const res = await callServer('cast_app_set_model', {
+        member: mid,
+        scene: scope,
+        model: modelVal || 'default',
+        effort: effVal || 'default',
+      })
+      if (res?.ok && res.config) {
+        state.configData = res.config
+        delete state.modelDraft[key]
+        delete state.effortDraft[key]
+        showToast(`已保存 ${mid} 模型配置`)
+        renderModelsPane()
+      } else {
+        showToast(res?.error || '保存失败')
+      }
+    }
+  })
 }
 
 function renderOverview() {
@@ -321,12 +508,32 @@ function renderHero() {
   const idleMild = m.active && idle >= 45 && idle < 120
   state.lastIdleBucket = idleWarn ? 2 : idleMild ? 1 : 0
 
-  const usage = m.usage || {}
-  const tokParts = []
-  if (usage.input_tokens) tokParts.push(`入 ${usage.input_tokens.toLocaleString()}`)
-  if (usage.cached_input_tokens) tokParts.push(`缓 ${usage.cached_input_tokens.toLocaleString()}`)
-  if (usage.output_tokens) tokParts.push(`出 ${usage.output_tokens.toLocaleString()}`)
-  if (usage.cost_usd != null) tokParts.push(`$${Number(usage.cost_usd).toFixed(4)}`)
+  const tok = getRunTokens(m)
+  const sIdx = stageIndex(m)
+  const isErrEnd = !m.active && ['failed', 'timeout', 'cancelled'].includes(m.status)
+  const stages = ['1.启动', '2.思考', '3.工具', '4.输出', isErrEnd ? '5.异常' : '5.完成']
+  const stepperHtml = `<div class="stepper">${stages
+    .map((lbl, i) => {
+      let cls = 'step-item'
+      if (i < sIdx) cls += ' done'
+      else if (i === sIdx) cls += isErrEnd ? ' err' : m.active ? ' curr' : ' done'
+      return `<div class="${cls}">${i < sIdx ? '✓' : ''}${lbl}</div>`
+    })
+    .join('')}</div>`
+
+  const activeToolHtml =
+    m.active && m.active_tool
+      ? `<div class="active-tool"><span>🔧 <b>${esc(m.active_tool.name)}</b> ${m.active_tool.summary ? '— ' + esc(m.active_tool.summary) : ''}</span><span class="rc-dur">${fmtDur(Math.max(0, Date.now() / 1000 - (m.active_tool.started_at || Date.now() / 1000)))}</span></div>`
+      : ''
+
+  const tokGridHtml = `<div class="tok-grid">
+    <div class="tok-box"><span class="tl">总 Token</span><span class="tv">${tok.hasReal ? fmtTok(tok.total) : tok.est > 0 ? '~' + fmtTok(tok.est) + '估' : '待上报'}</span></div>
+    <div class="tok-box"><span class="tl">输入</span><span class="tv">${tok.inp ? fmtTok(tok.inp) : '-'}</span></div>
+    <div class="tok-box"><span class="tl">缓存</span><span class="tv">${tok.cache ? fmtTok(tok.cache) : '-'}</span></div>
+    <div class="tok-box"><span class="tl">思考</span><span class="tv">${tok.think ? fmtTok(tok.think) : m.thought_chars ? '~' + fmtTok(Math.round(m.thought_chars / 3.2)) : '-'}</span></div>
+    <div class="tok-box"><span class="tl">输出</span><span class="tv">${tok.out ? fmtTok(tok.out) : m.output_chars ? '~' + fmtTok(Math.round(m.output_chars / 3.2)) : '-'}</span></div>
+    ${tok.cost != null ? `<div class="tok-box"><span class="tl">费用</span><span class="tv">$${Number(tok.cost).toFixed(4)}</span></div>` : ''}
+  </div>`
 
   const cancelControls = m.active
     ? state.confirmCancelId === m.run_id
@@ -334,15 +541,17 @@ function renderHero() {
       : `<button class="btn xs danger" id="btnCancel">🛑 停止</button>`
     : `<button class="btn xs" id="btnDelete">删除</button>`
 
-  const planHtml =
-    m.plan && m.plan.length
-      ? `<div class="plan-box"><div style="font-size:11px;font-weight:700;color:var(--fg-2)">执行计划</div>${m.plan
-          .map((p) => {
-            const icon = p.status === 'completed' || p.status === 'done' ? '✅' : p.status === 'in_progress' ? '🔄' : '⬜'
-            return `<div>${icon} ${esc(p.content)}</div>`
-          })
-          .join('')}</div>`
-      : ''
+  let planHtml = ''
+  if (m.plan && m.plan.length) {
+    const doneCnt = m.plan.filter((p) => p.status === 'completed' || p.status === 'done').length
+    const pct = Math.round((doneCnt / m.plan.length) * 100)
+    planHtml = `<div class="plan-box"><div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:var(--fg-2)"><span>计划进度</span><span>${doneCnt}/${m.plan.length} (${pct}%)</span></div><div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>${m.plan
+      .map((p) => {
+        const icon = p.status === 'completed' || p.status === 'done' ? '✅' : p.status === 'in_progress' ? '🔄' : '⬜'
+        return `<div>${icon} ${esc(p.content)}</div>`
+      })
+      .join('')}</div>`
+  }
 
   els.heroCard.innerHTML = `
     <div class="hero-top">
@@ -350,14 +559,18 @@ function renderHero() {
         <span class="dot ${dotCls}"></span>
         <h2>${esc(m.caller_label || m.caller || '主助手')} → ${esc(m.short || m.member)} · ${esc(m.scene_name || m.scene)}</h2>
         <span class="badge ${stColor}">${esc(stLabel)}</span>
+        <span class="badge blue">🤖 ${esc(m.model || '默认模型')}</span>
+        <span class="badge purple">🧠 ${esc(m.effort || '默认')}</span>
         <span class="badge">${m.write ? '可写' : '只读'}</span>
-        ${m.model ? `<span class="badge">${esc(m.model)}</span>` : ''}
       </div>
       <div class="hero-acts">
+        <button class="btn xs" id="btnSwitchModel">⚙️ 换模型</button>
         <button class="btn xs" id="btnToggleTask">${state.showTask ? '隐任务' : '任务'}</button>
         ${cancelControls}
       </div>
     </div>
+    ${stepperHtml}
+    ${activeToolHtml}
     <div class="hero-phase">${esc(m.phase || '')}</div>
     <div class="hero-path">${esc(m.folder || '')}${m.session ? ` ｜ ${esc(m.session)}` : ''}</div>
     <div class="kpi-row">
@@ -365,8 +578,8 @@ function renderHero() {
       ${m.active ? `<div class="kpi${idleWarn ? ' err' : idleMild ? ' warn' : ''}">活动 <b id="heroIdle">${fmtDur(idle)}前</b></div>` : ''}
       <div class="kpi">工具 <b>${m.tool_count || 0}</b></div>
       <div class="kpi">文件 <b>${(m.changed_files || []).length}</b></div>
-      ${tokParts.length ? `<div class="kpi">用量 <b>${esc(tokParts.join(' · '))}</b></div>` : ''}
     </div>
+    ${tokGridHtml}
     ${idleWarn ? `<div class="banner warn">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待响应或已卡住。可切到「日志」查看或点击「停止」。</div>` : ''}
     ${m.error ? `<div class="banner err">错误：${esc(m.error)}</div>` : ''}
     ${(m.problems && m.problems.length) ? `<div class="banner warn">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}
@@ -377,6 +590,11 @@ function renderHero() {
   els.cntEvents.textContent = String(state.events.length)
   els.cntFiles.textContent = String((m.changed_files || []).length)
 
+  $('btnSwitchModel').onclick = () => {
+    state.viewMode = 'models'
+    loadConfigData()
+    renderRunList()
+  }
   $('btnToggleTask').onclick = () => {
     state.showTask = !state.showTask
     renderHero()
@@ -708,6 +926,11 @@ els.tabBtns.querySelectorAll('.tab-btn').forEach((btn) => {
 els.runSelect.onchange = (e) => selectRun(e.target.value, true)
 els.btnOverview.onclick = () => {
   state.viewMode = 'overview'
+  renderRunList()
+}
+els.btnModels.onclick = () => {
+  state.viewMode = 'models'
+  loadConfigData()
   renderRunList()
 }
 els.btnRefresh.onclick = () => pollOnce(false)

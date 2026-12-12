@@ -2,7 +2,7 @@
 // Agent Cast Monitor — Zero-dependency MCP Server, Antigravity MCP App Host,
 // and Persistent Local Web + SSE Dashboard Server (127.0.0.1:18429).
 
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -93,21 +93,177 @@ function readJsonSafe(filePath) {
   }
 }
 
+const DEFAULT_SCENES = [
+  { id: 'plan', name: '独立出方案' },
+  { id: 'check', name: '看方案' },
+  { id: 'work', name: '派活' },
+  { id: 'review', name: '审改动' },
+  { id: 'ask', name: '随便问' },
+]
+const VALID_EFFORTS = new Set(['', 'default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+function getModelsCachePath() {
+  return join(dirname(getConfigPath()), 'models-cache.json')
+}
+
+function readCodexDefaults() {
+  const p = join(homedir(), '.codex', 'config.toml')
+  try {
+    if (!existsSync(p)) return { model: '', effort: '' }
+    const txt = readFileSync(p, 'utf8').slice(0, 32768)
+    const m = txt.match(/^\s*model\s*=\s*["']([^"']+)["']/m)
+    const e = txt.match(/^\s*model_reasoning_effort\s*=\s*["']([^"']+)["']/m)
+    return { model: m ? m[1].trim() : '', effort: e ? e[1].trim() : '' }
+  } catch {
+    return { model: '', effort: '' }
+  }
+}
+
 function readConfigMembers() {
   const raw = readJsonSafe(getConfigPath())
   if (!raw || typeof raw !== 'object' || !raw.members) return []
   const tested = raw.tested || {}
+  const cache = readJsonSafe(getModelsCachePath()) || {}
+  const codexDef = readCodexDefaults()
   return Object.entries(raw.members).map(([id, m]) => {
     const t = tested[id] || {}
+    const c = cache[id] || {}
+    const kind = (m && m.kind) || ''
     return {
       id,
       short: (m && m.short) || id,
       label: (m && m.label) || id,
-      kind: (m && m.kind) || '',
+      kind,
+      model: (m && m.model) || '',
+      effort: (m && m.effort) || '',
+      detected_model: c.current_model || (kind === 'codex' ? codexDef.model : '') || '',
+      detected_effort: c.current_effort || (kind === 'codex' ? codexDef.effort : '') || '',
+      cached_models: Array.isArray(c.models) ? c.models : [],
+      cached_efforts: Array.isArray(c.efforts) && c.efforts.length ? c.efforts : ['low', 'medium', 'high', 'xhigh'],
+      cache_updated_at: c.updated_at || null,
       answers: t.answers ?? null,
       writes: t.writes ?? null,
       why: t.why || '',
     }
+  })
+}
+
+function readFullConfig() {
+  const raw = readJsonSafe(getConfigPath())
+  const scenes = raw && typeof raw.scenes === 'object' && raw.scenes ? raw.scenes : {}
+  return {
+    ok: true,
+    members: readConfigMembers(),
+    scenes,
+    scene_list: DEFAULT_SCENES,
+  }
+}
+
+function updateMemberModelConfig(member, scene = 'global', model = undefined, effort = undefined) {
+  const cfgPath = getConfigPath()
+  const cfg = readJsonSafe(cfgPath)
+  if (!cfg || !cfg.members || !cfg.members[member]) {
+    return { ok: false, error: `找不到成员 ${member}` }
+  }
+  if (effort !== undefined && !VALID_EFFORTS.has(String(effort).trim())) {
+    return { ok: false, error: `无效的思考强度：${effort}` }
+  }
+  const cleanScene = String(scene || 'global').trim()
+  if (!cleanScene || cleanScene === 'global') {
+    const mObj = cfg.members[member]
+    if (model !== undefined) {
+      const mv = String(model).trim()
+      if (!mv || mv === 'default') delete mObj.model
+      else mObj.model = mv
+    }
+    if (effort !== undefined) {
+      const ev = String(effort).trim()
+      if (!ev || ev === 'default') delete mObj.effort
+      else mObj.effort = ev
+    }
+  } else {
+    cfg.scenes = cfg.scenes || {}
+    const sEntry = (cfg.scenes[cleanScene] = cfg.scenes[cleanScene] || {})
+    sEntry.set = sEntry.set || {}
+    const own = (sEntry.set[member] = sEntry.set[member] || {})
+    if (model !== undefined) {
+      const mv = String(model).trim()
+      if (!mv || mv === 'default') delete own.model
+      else own.model = mv
+    }
+    if (effort !== undefined) {
+      const ev = String(effort).trim()
+      if (!ev || ev === 'default') delete own.effort
+      else own.effort = ev
+    }
+    if (!Object.keys(own).length) delete sEntry.set[member]
+    if (!Object.keys(sEntry.set).length) delete sEntry.set
+    if (!Object.keys(sEntry).length) delete cfg.scenes[cleanScene]
+  }
+  try {
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8')
+    return { ok: true, member, scene: cleanScene || 'global', config: readFullConfig() }
+  } catch (err) {
+    return { ok: false, error: `保存配置失败：${err.message}` }
+  }
+}
+
+function findCastPy() {
+  const home = homedir()
+  const candidates = [
+    join(home, '.gemini', 'config', 'skills', 'agent-cast', 'cast.py'),
+    join(home, '.agents', 'skills', 'agent-cast', 'cast.py'),
+    join(home, '.claude', 'skills', 'agent-cast', 'cast.py'),
+  ]
+  for (const p of candidates) {
+    if (existsSync(p)) return p
+  }
+  return null
+}
+
+function probeMemberModels(member) {
+  return new Promise((resolvePromise) => {
+    const castPy = findCastPy()
+    if (!castPy) return resolvePromise({ ok: false, error: '找不到 cast.py' })
+    const py = process.platform === 'win32' ? 'python' : 'python3'
+    const env = { ...process.env, AGENT_CAST_CONFIG: getConfigPath(), PYTHONUTF8: '1' }
+    execFile(py, [castPy, 'models', member, '--json'], { timeout: 50000, env, windowsHide: true }, (err, stdout, stderr) => {
+      if (err) {
+        return resolvePromise({ ok: false, error: (stderr || stdout || err.message || '').trim().slice(-300) })
+      }
+      try {
+        const data = JSON.parse(stdout)
+        resolvePromise({ ok: true, ...data, config: readFullConfig() })
+      } catch {
+        resolvePromise({ ok: false, error: '解析模型列表失败' })
+      }
+    })
+  })
+}
+
+function readJsonRequestBody(req, maxBytes = 512 * 1024) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let body = ''
+    let size = 0
+    req.setEncoding('utf8')
+    req.on('data', (chunk) => {
+      size += Buffer.byteLength(chunk, 'utf8')
+      if (size > maxBytes) {
+        rejectPromise(new Error('Payload too large'))
+        req.destroy()
+        return
+      }
+      body += chunk
+    })
+    req.on('end', () => {
+      if (!body.trim()) return resolvePromise({})
+      try {
+        resolvePromise(JSON.parse(body))
+      } catch {
+        rejectPromise(new Error('Invalid JSON'))
+      }
+    })
+    req.on('error', rejectPromise)
   })
 }
 
@@ -444,6 +600,10 @@ function startEmbeddedWebServer(preferredPort = DEFAULT_WEB_PORT, version = '1.0
         })
       }
 
+      if (pathname === '/api/config') {
+        return sendJson(200, readFullConfig())
+      }
+
       if (pathname === '/api/stream') {
         const selectedParam = urlObj.searchParams.get('run') || ''
         let lastSeq = Number(urlObj.searchParams.get('after') || 0) || 0
@@ -568,6 +728,31 @@ function startEmbeddedWebServer(preferredPort = DEFAULT_WEB_PORT, version = '1.0
 
     if (req.method === 'POST') {
       if (!isLocalOrigin(req)) return sendJson(403, { ok: false, error: 'Forbidden origin' })
+      if (pathname === '/api/config/model') {
+        readJsonRequestBody(req)
+          .then((body) => {
+            const res = updateMemberModelConfig(
+              String(body.member || ''),
+              String(body.scene || 'global'),
+              'model' in body ? body.model : undefined,
+              'effort' in body ? body.effort : undefined,
+            )
+            sendJson(res.ok ? 200 : 400, res)
+          })
+          .catch((e) => sendJson(400, { ok: false, error: e.message }))
+        return
+      }
+      if (pathname === '/api/models/probe') {
+        readJsonRequestBody(req)
+          .then(async (body) => {
+            const member = String(body.member || '').trim()
+            if (!member) return sendJson(400, { ok: false, error: '缺少 member 参数' })
+            const res = await probeMemberModels(member)
+            sendJson(res.ok ? 200 : 400, res)
+          })
+          .catch((e) => sendJson(400, { ok: false, error: e.message }))
+        return
+      }
       req.resume()
       if (pathname === '/api/runs/clear') {
         return sendJson(200, clearFinishedRuns())
@@ -779,6 +964,42 @@ export const TOOL_DEFINITIONS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'cast_app_get_config',
+    title: 'Get members, scenes, and cached models',
+    description: 'Internal app-only tool for agent-cast-monitor MCP App.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'cast_app_probe_models',
+    title: 'Probe available models for a member',
+    description: 'Internal app-only tool for agent-cast-monitor MCP App.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['member'],
+      properties: { member: { type: 'string' } },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'cast_app_set_model',
+    title: 'Set member model and reasoning effort',
+    description: 'Internal app-only tool for agent-cast-monitor MCP App.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['member'],
+      properties: {
+        member: { type: 'string' },
+        scene: { type: 'string' },
+        model: { type: 'string' },
+        effort: { type: 'string' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ]
 
 export function createMcpRuntime(options = {}) {
@@ -923,6 +1144,35 @@ export function createMcpRuntime(options = {}) {
       const res = await ensureWebDashboard(args.run_id || '', Boolean(args.open_browser))
       return {
         content: [{ type: 'text', text: res.ok ? `Web UI ready at ${res.run_url}` : res.error }],
+        structuredContent: res,
+      }
+    }
+
+    if (name === 'cast_app_get_config') {
+      const res = readFullConfig()
+      return {
+        content: [{ type: 'text', text: `Loaded ${res.members.length} members` }],
+        structuredContent: res,
+      }
+    }
+
+    if (name === 'cast_app_probe_models') {
+      const res = await probeMemberModels(String(args.member || ''))
+      return {
+        content: [{ type: 'text', text: res.ok ? `Probed ${(res.models || []).length} models` : res.error }],
+        structuredContent: res,
+      }
+    }
+
+    if (name === 'cast_app_set_model') {
+      const res = updateMemberModelConfig(
+        String(args.member || ''),
+        String(args.scene || 'global'),
+        'model' in args ? args.model : undefined,
+        'effort' in args ? args.effort : undefined,
+      )
+      return {
+        content: [{ type: 'text', text: res.ok ? `Updated ${args.member}` : res.error }],
         structuredContent: res,
       }
     }
