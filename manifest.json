@@ -1,6 +1,6 @@
 {
   "name": "agent-cast-suite",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "upstream": "https://github.com/KKKKhazix/khazix-skills",
   "includes": [
     "payload/agent-cast",
@@ -12,8 +12,8 @@
     "launch.ps1": "89ba50e562eb15328d2bdd4680af180869e798b715298dbc8a20b6599deefaa4",
     "LICENSE": "ebac7a555007411025f709a5053dbe25228356760f6b404eefe4e32fb24b8795",
     "payload/agent-cast/agent-cast.ico": "85e41104e0321bfab65a4fc8e276070b04617b938236cb06ac451216bda2eff8",
-    "payload/agent-cast/agents.json": "d018149cf2c93e7412ef64a063a4501830e739851c27cae3f1c249e11e08081c",
-    "payload/agent-cast/cast.py": "9ad318fa7110bb83d7172468a6ca337dfdb27f9bf45f7f9255b3abae74a68949",
+    "payload/agent-cast/agents.json": "eaf8f383efb05c6a7d1ef0113633864cb0f58616c6f245565b7b1f8ddc3e697c",
+    "payload/agent-cast/cast.py": "7cf219911651db7d499d905a113a734e7b487e580d0ce9bc7db5c9e656e11ddc",
     "payload/agent-cast/cast_monitor.py": "ad749dd94f1311eeab1a2236db6f740b14938fd5e085c0f38f1fe2f068a763c8",
     "payload/agent-cast/cast_web.py": "edbe2fb0c552d69d9ae3e7d3cd1ff10d9e244b35665d7f4dbf32b146df6db5fc",
     "payload/agent-cast/deploy/tencent-cloud/deploy.sh": "1332f5c87d8e5593715b4ae7024a867ac40f05c87653ef3e56fc5228e3d2a84d",

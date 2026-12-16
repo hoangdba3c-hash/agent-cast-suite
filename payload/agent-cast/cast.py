@@ -1191,6 +1191,7 @@ def call_agy(
     try:
         args = member["cmd"] + [
             "-p", cli_prompt, "--output-format", "stream-json",
+            "--dangerously-skip-permissions",
             "--print-timeout", f"{max(1, int((deadline - time.time()) / 60))}m",
         ]
         if model:
@@ -1455,8 +1456,12 @@ def call_acp(
                 entries = update.get("entries") or []
                 if tracker is not None and isinstance(entries, list):
                     tracker.emit_plan(entries)
-            elif kind_u in ("usage_update", "usage", "token_usage") or isinstance(update.get("usage"), dict):
-                u = update.get("usage") if isinstance(update.get("usage"), dict) else update
+            elif kind_u in ("usage_update", "usage", "token_usage") or isinstance(update.get("usage"), dict) or isinstance((update.get("_meta") or {}).get("turnUsage"), dict):
+                u = (
+                    update.get("usage")
+                    if isinstance(update.get("usage"), dict)
+                    else ((update.get("_meta") or {}).get("turnUsage") if isinstance((update.get("_meta") or {}).get("turnUsage"), dict) else update)
+                )
                 if tracker is not None and isinstance(u, dict):
                     tracker.emit_usage(
                         input_tokens=int(u.get("inputTokens") or u.get("input_tokens") or u.get("promptTokens") or 0),
@@ -1570,7 +1575,10 @@ def call_acp(
             cur_vals["model"] = str(opened["models"]["currentModelId"])
         log.write(f"[可选] {json.dumps(info, ensure_ascii=False)}\n")
         if tracker is not None:
-            tracker.set_model_info(model or cur_vals.get("model", ""), effort or cur_vals.get("effort", ""))
+            eff_model = model or cur_vals.get("model", "")
+            m_suf = re.search(r"-(low|medium|high|xhigh|max)$", eff_model)
+            eff_effort = (m_suf.group(1) if (m_suf and not info.get("effort")) else (effort or cur_vals.get("effort", "")))
+            tracker.set_model_info(eff_model, eff_effort)
             if info.get("model") or info.get("effort"):
                 cast_monitor.save_models_cache_entry(
                     config_path(),
@@ -1587,10 +1595,12 @@ def call_acp(
         def pick(what: str, label: str, value: str) -> None:
             option, have = offered(what)
             low = value.lower()
+            base_low = re.sub(r"-(low|medium|high|xhigh|max)$", "", low) if what == "model" else low
             hit = (
                 [c for c in have if value in (c.get("value"), c.get("name"))]
                 or [c for c in have if low in (str(c.get("value", "")).lower(), str(c.get("name", "")).lower())]
                 or [c for c in have if low in str(c.get("value", "")).lower()]
+                or ([c for c in have if base_low in (str(c.get("value", "")).lower(), str(c.get("name", "")).lower())] if base_low != low else [])
             )
             if len(hit) != 1:
                 raise Fail(
@@ -1610,7 +1620,9 @@ def call_acp(
             else:
                 pick("model", "模型", model)
         if effort:
-            if resume and not info["effort"]:
+            if re.search(r"-(low|medium|high|xhigh|max)$", model) and not info["effort"]:
+                log.write(f"[深度] 模型 {model} 已自带思考深度，跳过单独设置深度\n")
+            elif resume and not info["effort"]:
                 log.write(f"[深度] 续聊未返回可选列表，沿用原会话深度（预设为 {effort}）\n")
             elif member.get("firm") or effort in info["effort"]:
                 pick("effort", "推理深度", effort)
@@ -1621,11 +1633,17 @@ def call_acp(
             tracker.emit("status", title="已发送任务", status="thinking", phase="等待助手思考与响应…")
         finished = request("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]})
         if tracker is not None:
-            fin_u = finished.get("usage") or (finished.get("_meta") or {}).get("usage")
+            meta_fin = finished.get("_meta") or {}
+            fin_u = (
+                finished.get("usage")
+                or meta_fin.get("usage")
+                or meta_fin.get("turnUsage")
+                or (meta_fin.get("antigravity") or {}).get("turnUsage")
+            )
             if isinstance(fin_u, dict):
                 tracker.emit_usage(
                     input_tokens=int(fin_u.get("inputTokens") or fin_u.get("input_tokens") or fin_u.get("promptTokens") or 0),
-                    cached_input_tokens=int(fin_u.get("cachedInputTokens") or fin_u.get("cacheReadTokens") or fin_u.get("cached_input_tokens") or 0),
+                    cached_input_tokens=int(fin_u.get("cachedInputTokens") or fin_u.get("cacheReadTokens") or fin_u.get("cached_input_tokens") or fin_u.get("cache_read_tokens") or 0),
                     output_tokens=int(fin_u.get("outputTokens") or fin_u.get("output_tokens") or fin_u.get("completionTokens") or 0),
                     thinking_tokens=int(fin_u.get("thinkingTokens") or fin_u.get("reasoningTokens") or fin_u.get("thinking_tokens") or 0),
                     total_tokens=int(fin_u.get("totalTokens") or fin_u.get("total_tokens") or 0),
