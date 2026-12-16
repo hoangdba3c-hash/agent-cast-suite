@@ -106,6 +106,45 @@ function getModelsCachePath() {
   return join(dirname(getConfigPath()), 'models-cache.json')
 }
 
+function getLimitsPath() {
+  return join(dirname(getConfigPath()), 'limits.json')
+}
+
+const DEFAULT_LIMITS = { warn_tools: 40, max_tools: 0, warn_minutes: 20, max_minutes: 0, auto_stop: false }
+
+function readLimitsConfig() {
+  const raw = readJsonSafe(getLimitsPath())
+  const out = { ...DEFAULT_LIMITS }
+  if (raw && typeof raw === 'object') {
+    for (const k of ['warn_tools', 'max_tools', 'warn_minutes', 'max_minutes']) {
+      if (raw[k] !== undefined && raw[k] !== null && Number.isFinite(Number(raw[k]))) {
+        out[k] = Math.max(0, Math.floor(Number(raw[k])))
+      }
+    }
+    if ('auto_stop' in raw) out.auto_stop = Boolean(raw.auto_stop)
+  }
+  return out
+}
+
+function saveLimitsConfig(body) {
+  const cur = readLimitsConfig()
+  for (const k of ['warn_tools', 'max_tools', 'warn_minutes', 'max_minutes']) {
+    if (body && body[k] !== undefined && body[k] !== null) {
+      const v = Number(body[k])
+      if (!Number.isFinite(v) || v < 0) return { ok: false, error: `参数 ${k} 必须是非负整数` }
+      cur[k] = Math.floor(v)
+    }
+  }
+  if (body && 'auto_stop' in body) cur.auto_stop = Boolean(body.auto_stop)
+  try {
+    mkdirSync(dirname(getLimitsPath()), { recursive: true })
+    writeFileSync(getLimitsPath(), JSON.stringify(cur, null, 2) + '\n', 'utf8')
+    return { ok: true, limits: cur, config: readFullConfig() }
+  } catch (err) {
+    return { ok: false, error: `保存护栏配置失败：${err.message}` }
+  }
+}
+
 function readCodexDefaults() {
   const p = join(homedir(), '.codex', 'config.toml')
   try {
@@ -202,6 +241,7 @@ function readFullConfig() {
     members: readConfigMembers(),
     scenes,
     scene_list: DEFAULT_SCENES,
+    limits: readLimitsConfig(),
   }
 }
 
@@ -788,6 +828,15 @@ function startEmbeddedWebServer(preferredPort = DEFAULT_WEB_PORT, version = '1.0
           .catch((e) => sendJson(400, { ok: false, error: e.message }))
         return
       }
+      if (pathname === '/api/config/limits') {
+        readJsonRequestBody(req)
+          .then((body) => {
+            const res = saveLimitsConfig(body)
+            sendJson(res.ok ? 200 : 400, res)
+          })
+          .catch((e) => sendJson(400, { ok: false, error: e.message }))
+        return
+      }
       if (pathname === '/api/models/probe') {
         readJsonRequestBody(req)
           .then(async (body) => {
@@ -1046,6 +1095,23 @@ export const TOOL_DEFINITIONS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'cast_app_set_limits',
+    title: 'Set single-run warning and circuit-breaker limits',
+    description: 'Internal app-only tool for agent-cast-monitor MCP App.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        warn_tools: { type: 'number' },
+        max_tools: { type: 'number' },
+        warn_minutes: { type: 'number' },
+        max_minutes: { type: 'number' },
+        auto_stop: { type: 'boolean' },
+      },
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ]
 
 export function createMcpRuntime(options = {}) {
@@ -1219,6 +1285,14 @@ export function createMcpRuntime(options = {}) {
       )
       return {
         content: [{ type: 'text', text: res.ok ? `Updated ${args.member}` : res.error }],
+        structuredContent: res,
+      }
+    }
+
+    if (name === 'cast_app_set_limits') {
+      const res = saveLimitsConfig(args)
+      return {
+        content: [{ type: 'text', text: res.ok ? 'Updated limits' : res.error }],
         structuredContent: res,
       }
     }

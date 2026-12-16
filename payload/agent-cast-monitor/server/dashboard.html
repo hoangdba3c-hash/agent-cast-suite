@@ -689,8 +689,12 @@ function getRunTokens(meta) {
   const out = Number(u.output_tokens || 0);
   const think = Number(u.thinking_tokens || 0);
   const total = Number(u.total_tokens || 0) || (inp + out);
+  // OpenAI/Codex: input_tokens includes cached_input_tokens; Gemini/Agy: cache_read_tokens is separate.
+  const newInput = (inp >= cache && cache > 0) ? (inp - cache) : inp;
+  const cacheBase = (inp >= cache && cache > 0) ? inp : (inp + cache);
+  const cachePct = (cache > 0 && cacheBase > 0) ? Math.round((cache / cacheBase) * 100) : 0;
   const est = Math.round(((meta && meta.thought_chars) || 0) / 3.2 + ((meta && meta.output_chars) || 0) / 3.2);
-  return { inp, cache, out, think, total, cost: u.cost_usd, est, hasReal: total > 0 || inp > 0 || out > 0 || cache > 0 };
+  return { inp, cache, newInput, cachePct, out, think, total, cost: u.cost_usd, est, hasReal: total > 0 || inp > 0 || out > 0 || cache > 0 };
 }
 
 function stageIndex(m) {
@@ -808,15 +812,40 @@ function renderModelsPanel() {
     return;
   }
 
+  const limits = cfg.limits || { warn_tools: 40, max_tools: 0, warn_minutes: 20, max_minutes: 0, auto_stop: false };
   wrap.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
       <div>
-        <h2 style="margin:0;font-size:16px">⚙️ 模型与思考强度管理</h2>
-        <div style="font-size:12px;color:var(--text-2);margin-top:2px">查看每个 Agent 当前与可用模型，支持搜索筛选，并按「全局默认」或「指定场景」即时切换模型与思考深度。</div>
+        <h2 style="margin:0;font-size:16px">⚙️ 模型、思考强度与防烧爆护栏</h2>
+        <div style="font-size:12px;color:var(--text-2);margin-top:2px">查看并切换每个 Agent 的模型与思考深度，同时可设置单任务工具次数与耗时上限，防止跑偏烧光额度。</div>
       </div>
       <div style="display:flex;gap:6px">
         <button class="btn primary sm" id="btnProbeAll" ${state.probingAll ? 'disabled' : ''}>${state.probingAll ? '全部探测中…' : '🔍 一键探测全部'}</button>
         <button class="btn sm" id="btnReloadCfg">↻ 刷新配置</button>
+      </div>
+    </div>
+    <div class="model-card" style="border-color:rgba(251,191,36,0.35)">
+      <div class="run-top">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b style="font-size:14px">🛡️ 单任务防烧爆护栏（告警 / 自动熔断）</b>
+          <span class="badge ${limits.auto_stop ? 'red' : 'amber'}">${limits.auto_stop ? '自动熔断已开启' : '仅告警模式'}</span>
+        </div>
+        <button class="btn primary sm" id="btnSaveLimits">💾 保存护栏</button>
+      </div>
+      <div class="form-row">
+        <label style="font-size:12px;color:var(--text-2)">工具告警阈值：</label>
+        <input class="inp" type="number" min="0" style="width:78px" id="limWarnTools" value="${limits.warn_tools || 0}"> <span style="font-size:11px;color:var(--text-3)">次</span>
+        <label style="font-size:12px;color:var(--text-2);margin-left:8px">耗时告警阈值：</label>
+        <input class="inp" type="number" min="0" style="width:78px" id="limWarnMin" value="${limits.warn_minutes || 0}"> <span style="font-size:11px;color:var(--text-3)">分钟</span>
+      </div>
+      <div class="form-row">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="limAutoStop"${limits.auto_stop ? ' checked' : ''}> <b>超过熔断上限时自动中止任务</b>
+        </label>
+        <label style="font-size:12px;color:var(--text-2);margin-left:8px">工具熔断上限：</label>
+        <input class="inp" type="number" min="0" style="width:78px" id="limMaxTools" value="${limits.max_tools || 0}"> <span style="font-size:11px;color:var(--text-3)">次（0不限）</span>
+        <label style="font-size:12px;color:var(--text-2);margin-left:8px">耗时熔断上限：</label>
+        <input class="inp" type="number" min="0" style="width:78px" id="limMaxMin" value="${limits.max_minutes || 0}"> <span style="font-size:11px;color:var(--text-3)">分钟（0不限）</span>
       </div>
     </div>
     ${members.map((m) => {
@@ -878,6 +907,27 @@ function renderModelsPanel() {
   `;
 
   if ($('btnReloadCfg')) $('btnReloadCfg').onclick = loadConfigData;
+  if ($('btnSaveLimits')) $('btnSaveLimits').onclick = async () => {
+    const payload = {
+      warn_tools: Number($('limWarnTools').value || 0),
+      warn_minutes: Number($('limWarnMin').value || 0),
+      max_tools: Number($('limMaxTools').value || 0),
+      max_minutes: Number($('limMaxMin').value || 0),
+      auto_stop: Boolean($('limAutoStop').checked),
+    };
+    const res = await fetch('/api/config/limits', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (data.ok && data.config) {
+      state.configData = data.config;
+      $('btnSaveLimits').textContent = '✓ 已保存';
+      setTimeout(() => renderModelsPanel(), 800);
+    } else {
+      alert(data.error || '保存护栏失败');
+    }
+  };
   if ($('btnProbeAll')) $('btnProbeAll').onclick = async () => {
     state.probingAll = true;
     renderModelsPanel();
@@ -1110,8 +1160,8 @@ function renderHero() {
 
   const tokenGridHtml = `<div class="tok-grid">
     <div class="tok-box"><span class="tl">总 Token</span><span class="tv">${tok.hasReal ? fmtTok(tok.total) : (tok.est > 0 ? '~' + fmtTok(tok.est) + ' 估' : '待上报')}</span></div>
-    <div class="tok-box"><span class="tl">输入 Input</span><span class="tv">${tok.inp ? tok.inp.toLocaleString() : '-'}</span></div>
-    <div class="tok-box"><span class="tl">缓存读取 Cache</span><span class="tv">${tok.cache ? tok.cache.toLocaleString() : '-'}</span></div>
+    <div class="tok-box" style="border-color:rgba(96,165,250,0.4)"><span class="tl">实际新增输入（未缓存）</span><span class="tv" style="color:var(--accent)">${tok.inp ? tok.newInput.toLocaleString() : '-'}</span></div>
+    <div class="tok-box"><span class="tl">缓存命中${tok.cachePct ? ` (${tok.cachePct}%)` : ''}</span><span class="tv" style="color:var(--green)">${tok.cache ? fmtTok(tok.cache) : '-'}</span></div>
     <div class="tok-box"><span class="tl">思考 Thinking</span><span class="tv">${tok.think ? tok.think.toLocaleString() : (m.thought_chars ? '~' + fmtTok(Math.round(m.thought_chars / 3.2)) + ' 估' : '-')}</span></div>
     <div class="tok-box"><span class="tl">输出 Output</span><span class="tv">${tok.out ? tok.out.toLocaleString() : (m.output_chars ? '~' + fmtTok(Math.round(m.output_chars / 3.2)) + ' 估' : '-')}</span></div>
     ${tok.cost != null ? `<div class="tok-box"><span class="tl">估算费用</span><span class="tv">$${Number(tok.cost).toFixed(4)}</span></div>` : ''}
@@ -1165,6 +1215,8 @@ function renderHero() {
       <div class="kpi">事件 <b>${m.event_count || state.events.length}</b></div>
     </div>
     ${tokenGridHtml}
+    ${m.limit_tripped ? `<div class="err-banner">🛑 ${esc(m.limit_tripped)}</div>` : ''}
+    ${m.limit_warning && !m.limit_tripped ? `<div class="stall-banner">⚠ ${esc(m.limit_warning)}</div>` : ''}
     ${idleWarn ? `<div class="stall-banner">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待 API 响应，或子进程已卡住；你可以查看「原始日志」确认，或点击「停止任务」。</div>` : ''}
     ${m.error ? `<div class="err-banner">错误：${esc(m.error)}</div>` : ''}
     ${(m.problems && m.problems.length) ? `<div class="stall-banner">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}

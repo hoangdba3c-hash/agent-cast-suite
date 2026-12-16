@@ -994,7 +994,7 @@ def _run_subprocess(
         while proc.poll() is None:
             if tracker is not None and tracker.cancel_requested():
                 _terminate_process(proc)
-                raise RunCancelled("任务已被用户在监控看板中止")
+                raise RunCancelled(tracker.trip_reason() or "任务已被用户在监控看板中止")
             if time.time() > deadline:
                 _terminate_process(proc)
                 raise subprocess.TimeoutExpired(launch, timeout)
@@ -1092,10 +1092,21 @@ def call_codex(
     finally:
         if os.path.exists(out):
             os.remove(out)
-    if (returncode != 0 and not file_answer.strip() and not parser.last_message.strip()) or not answer.strip():
+    if (
+        (parser.turn_failed and not parser.turn_completed)
+        or (parser.error_text and not parser.turn_completed and not file_answer.strip())
+        or (returncode != 0 and not file_answer.strip())
+        or not answer.strip()
+    ):
         tail = parser.error_text or _log_tail(log, start) or _strip_ansi(stdout).strip()[-400:]
         needs_login = bool(AUTH_ERROR_RE.search(tail))
-        prefix = "它还没登录，请用户自己在终端里登录一次：" if needs_login else f"Codex 运行失败（退出码 {returncode}）："
+        is_quota = bool(re.search(r"out of credits|insufficient_quota|quota|billing|add credits|rate.?limit", tail, re.I))
+        if needs_login:
+            prefix = "它还没登录，请用户自己在终端里登录一次："
+        elif is_quota:
+            prefix = "Codex 额度/计费受限："
+        else:
+            prefix = f"Codex 运行失败（退出码 {returncode}）："
         raise Fail(prefix + (tail or "看进度日志"))
     found = re.search(r"^session id: (\S+)", header, re.M)
     has_banner = bool(re.search(r"^(?:session id|sandbox|model|workdir):", header, re.M))
@@ -1476,7 +1487,7 @@ def call_acp(
         send({"id": state["id"], "method": method, "params": params})
         while True:
             if tracker is not None and tracker.cancel_requested():
-                raise RunCancelled("任务已被用户在监控看板中止")
+                raise RunCancelled(tracker.trip_reason() or "任务已被用户在监控看板中止")
             if time.time() > deadline:
                 raise Fail("超过时限没答完，已停下")
             try:
@@ -1689,6 +1700,11 @@ def call(
         next_hb = time.time() + HEARTBEAT
         while not answered.wait(tick):
             now = time.time()
+            if tracker is not None:
+                try:
+                    tracker.check_limits()
+                except Exception:
+                    pass
             if can_watch_files and tracker is not None and watch_before is not None:
                 try:
                     _, cur_snap = snapshot(folder)
@@ -2316,6 +2332,7 @@ def test(args: list[str]) -> None:
                 remote_cfg=cast_monitor.load_remote_config(config_path()),
                 caller=caller_id,
                 caller_label=caller_label,
+                config_file=config_path(),
             )
             try:
                 got = call(
@@ -2517,6 +2534,7 @@ def run(args: list[str]) -> None:
                 remote_cfg=cast_monitor.load_remote_config(config_path()),
                 caller=caller_id,
                 caller_label=caller_label,
+                config_file=config_path(),
             )
             say(f"已交给 {name}（{scene['name']}，{'能改这个目录' if scene['write'] else '只看不改'}，模型 {model or '它的默认'}，深度 {effort or '默认'}），运行 ID：{tracker.run_id}，进度日志：{log.name}")
             ui_url = _maybe_start_web_ui(

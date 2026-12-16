@@ -323,8 +323,11 @@ function getRunTokens(meta) {
   const out = Number(u.output_tokens || 0)
   const think = Number(u.thinking_tokens || 0)
   const total = Number(u.total_tokens || 0) || (inp + out)
+  const newInput = inp >= cache && cache > 0 ? inp - cache : inp
+  const cacheBase = inp >= cache && cache > 0 ? inp : inp + cache
+  const cachePct = cache > 0 && cacheBase > 0 ? Math.round((cache / cacheBase) * 100) : 0
   const est = Math.round(((meta && meta.thought_chars) || 0) / 3.2 + ((meta && meta.output_chars) || 0) / 3.2)
-  return { inp, cache, out, think, total, cost: u.cost_usd, est, hasReal: total > 0 || inp > 0 || out > 0 || cache > 0 }
+  return { inp, cache, newInput, cachePct, out, think, total, cost: u.cost_usd, est, hasReal: total > 0 || inp > 0 || out > 0 || cache > 0 }
 }
 
 function stageIndex(m) {
@@ -445,12 +448,36 @@ function renderModelsPane() {
   const scenes = cfg.scenes || {}
   const sceneList = cfg.scene_list || []
 
+  const limits = cfg.limits || { warn_tools: 40, max_tools: 0, warn_minutes: 20, max_minutes: 0, auto_stop: false }
   els.modelsPane.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
-      <b style="font-size:13px">⚙️ 模型与思考强度管理</b>
+      <b style="font-size:13px">⚙️ 模型、强度与防烧爆护栏</b>
       <div style="display:flex;gap:5px">
         <button class="btn xs primary" id="btnProbeAll" ${state.probingAll ? 'disabled' : ''}>${state.probingAll ? '探测中…' : '🔍 全部探测'}</button>
         <button class="btn xs" id="btnReloadCfg">↻ 刷新</button>
+      </div>
+    </div>
+    <div class="m-card" style="border-color:var(--warn)">
+      <div class="rc-top">
+        <b>🛡️ 单任务防烧爆护栏 <span class="badge ${limits.auto_stop ? 'red' : 'amber'}">${limits.auto_stop ? '自动熔断' : '仅告警'}</span></b>
+        <button class="btn xs primary" id="btnSaveLimits">💾 保存</button>
+      </div>
+      <div class="m-row">
+        <span style="font-size:11px;color:var(--fg-2)">告警：工具≥</span>
+        <input class="m-inp" type="number" min="0" style="width:58px" id="limWarnTools" value="${limits.warn_tools || 0}">
+        <span style="font-size:11px;color:var(--fg-2)">耗时≥</span>
+        <input class="m-inp" type="number" min="0" style="width:58px" id="limWarnMin" value="${limits.warn_minutes || 0}">
+        <span style="font-size:11px;color:var(--fg-3)">分</span>
+      </div>
+      <div class="m-row">
+        <label style="display:flex;align-items:center;gap:4px;font-size:11px;cursor:pointer">
+          <input type="checkbox" id="limAutoStop"${limits.auto_stop ? ' checked' : ''}> 自动熔断
+        </label>
+        <span style="font-size:11px;color:var(--fg-2)">工具≤</span>
+        <input class="m-inp" type="number" min="0" style="width:58px" id="limMaxTools" value="${limits.max_tools || 0}">
+        <span style="font-size:11px;color:var(--fg-2)">耗时≤</span>
+        <input class="m-inp" type="number" min="0" style="width:58px" id="limMaxMin" value="${limits.max_minutes || 0}">
+        <span style="font-size:11px;color:var(--fg-3)">分</span>
       </div>
     </div>
     ${members
@@ -502,6 +529,22 @@ function renderModelsPane() {
   `
 
   if ($('btnReloadCfg')) $('btnReloadCfg').onclick = loadConfigData
+  if ($('btnSaveLimits')) $('btnSaveLimits').onclick = async () => {
+    const res = await callServer('cast_app_set_limits', {
+      warn_tools: Number($('limWarnTools').value || 0),
+      warn_minutes: Number($('limWarnMin').value || 0),
+      max_tools: Number($('limMaxTools').value || 0),
+      max_minutes: Number($('limMaxMin').value || 0),
+      auto_stop: Boolean($('limAutoStop').checked),
+    })
+    if (res?.ok && res.config) {
+      state.configData = res.config
+      showToast('已保存防烧爆护栏设置')
+      renderModelsPane()
+    } else {
+      showToast(res?.error || '保存护栏失败')
+    }
+  }
   if ($('btnProbeAll')) $('btnProbeAll').onclick = async () => {
     state.probingAll = true
     renderModelsPane()
@@ -706,8 +749,8 @@ function renderHero() {
 
   const tokGridHtml = `<div class="tok-grid">
     <div class="tok-box"><span class="tl">总 Token</span><span class="tv">${tok.hasReal ? fmtTok(tok.total) : tok.est > 0 ? '~' + fmtTok(tok.est) + '估' : '待上报'}</span></div>
-    <div class="tok-box"><span class="tl">输入</span><span class="tv">${tok.inp ? fmtTok(tok.inp) : '-'}</span></div>
-    <div class="tok-box"><span class="tl">缓存</span><span class="tv">${tok.cache ? fmtTok(tok.cache) : '-'}</span></div>
+    <div class="tok-box" style="border-color:var(--info)"><span class="tl">新增输入(未缓存)</span><span class="tv" style="color:var(--info)">${tok.inp ? fmtTok(tok.newInput) : '-'}</span></div>
+    <div class="tok-box"><span class="tl">缓存${tok.cachePct ? `(${tok.cachePct}%)` : ''}</span><span class="tv" style="color:var(--ok)">${tok.cache ? fmtTok(tok.cache) : '-'}</span></div>
     <div class="tok-box"><span class="tl">思考</span><span class="tv">${tok.think ? fmtTok(tok.think) : m.thought_chars ? '~' + fmtTok(Math.round(m.thought_chars / 3.2)) : '-'}</span></div>
     <div class="tok-box"><span class="tl">输出</span><span class="tv">${tok.out ? fmtTok(tok.out) : m.output_chars ? '~' + fmtTok(Math.round(m.output_chars / 3.2)) : '-'}</span></div>
     ${tok.cost != null ? `<div class="tok-box"><span class="tl">费用</span><span class="tv">$${Number(tok.cost).toFixed(4)}</span></div>` : ''}
@@ -758,6 +801,8 @@ function renderHero() {
       <div class="kpi">文件 <b>${(m.changed_files || []).length}</b></div>
     </div>
     ${tokGridHtml}
+    ${m.limit_tripped ? `<div class="banner err">🛑 ${esc(m.limit_tripped)}</div>` : ''}
+    ${m.limit_warning && !m.limit_tripped ? `<div class="banner warn">⚠ ${esc(m.limit_warning)}</div>` : ''}
     ${idleWarn ? `<div class="banner warn">⚠ 已静默 ${fmtDur(idle)}（超过 2 分钟无新事件），可能在深度思考、等待响应或已卡住。可切到「日志」查看或点击「停止」。</div>` : ''}
     ${m.error ? `<div class="banner err">错误：${esc(m.error)}</div>` : ''}
     ${(m.problems && m.problems.length) ? `<div class="banner warn">护栏提醒：${esc(m.problems.join('；'))}</div>` : ''}

@@ -86,6 +86,68 @@ def models_cache_path(config_file: str) -> str:
     return os.path.join(os.path.dirname(config_file), "models-cache.json")
 
 
+def limits_config_path(config_file: str) -> str:
+    return os.path.join(os.path.dirname(config_file), "limits.json")
+
+
+DEFAULT_LIMITS: dict[str, Any] = {
+    "warn_tools": 40,
+    "max_tools": 0,
+    "warn_minutes": 20,
+    "max_minutes": 0,
+    "auto_stop": False,
+}
+
+
+def load_limits_config(config_file: str) -> dict[str, Any]:
+    out = dict(DEFAULT_LIMITS)
+    path = limits_config_path(config_file)
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for key in ("warn_tools", "max_tools", "warn_minutes", "max_minutes"):
+                    if key in raw and raw[key] is not None:
+                        try:
+                            out[key] = max(0, int(raw[key]))
+                        except (TypeError, ValueError):
+                            pass
+                if "auto_stop" in raw:
+                    out["auto_stop"] = bool(raw["auto_stop"])
+        except (OSError, ValueError):
+            pass
+    for env_key, cfg_key in (
+        ("AGENT_CAST_WARN_TOOLS", "warn_tools"),
+        ("AGENT_CAST_MAX_TOOLS", "max_tools"),
+        ("AGENT_CAST_WARN_MINUTES", "warn_minutes"),
+        ("AGENT_CAST_MAX_MINUTES", "max_minutes"),
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val.isdigit():
+            out[cfg_key] = int(val)
+    if os.environ.get("AGENT_CAST_AUTO_STOP", "").strip().lower() in ("1", "true", "on", "yes"):
+        out["auto_stop"] = True
+    return out
+
+
+def save_limits_config(config_file: str, data: dict[str, Any]) -> dict[str, Any]:
+    cur = load_limits_config(config_file)
+    for key in ("warn_tools", "max_tools", "warn_minutes", "max_minutes"):
+        if key in data and data[key] is not None:
+            try:
+                cur[key] = max(0, int(data[key]))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": f"参数 {key} 必须是非负整数"}
+    if "auto_stop" in data:
+        cur["auto_stop"] = bool(data["auto_stop"])
+    try:
+        write_json_atomic_retry(limits_config_path(config_file), cur)
+    except OSError as err:
+        return {"ok": False, "error": f"保存护栏配置失败：{err}"}
+    return {"ok": True, "limits": cur}
+
+
 def load_models_cache(config_file: str) -> dict[str, Any]:
     path = models_cache_path(config_file)
     if not os.path.isfile(path):
@@ -616,9 +678,14 @@ class RunTracker:
         remote_cfg: Optional[dict[str, Any]] = None,
         caller: str = "",
         caller_label: str = "",
+        config_file: str = "",
     ) -> None:
         self._lock = threading.Lock()
         self.runs_root = runs_root
+        self.config_file = config_file
+        self._warned_tools = False
+        self._warned_minutes = False
+        self._tripped_reason = ""
         self.run_id = make_run_id(member)
         self.run_dir = os.path.join(runs_root, self.run_id)
         self.meta_path = os.path.join(self.run_dir, "meta.json")
@@ -715,6 +782,8 @@ class RunTracker:
             "answer_preview": "",
             "error": "",
             "problems": [],
+            "limit_warning": "",
+            "limit_tripped": "",
             "exit_code": None,
         }
         os.makedirs(self.run_dir, exist_ok=True)
@@ -829,6 +898,53 @@ class RunTracker:
 
     def cancel_requested(self) -> bool:
         return os.path.exists(self.cancel_path)
+
+    def trip_reason(self) -> str:
+        return self._tripped_reason
+
+    def check_limits(self) -> None:
+        if not self.config_file or self._finished or self._tripped_reason:
+            return
+        limits = load_limits_config(self.config_file)
+        now = time.time()
+        elapsed_min = (now - self.started_at) / 60.0
+        with self._lock:
+            tools = int(self.meta.get("tool_count") or 0)
+        warn_t = int(limits.get("warn_tools") or 0)
+        max_t = int(limits.get("max_tools") or 0)
+        warn_m = int(limits.get("warn_minutes") or 0)
+        max_m = int(limits.get("max_minutes") or 0)
+        auto_stop = bool(limits.get("auto_stop"))
+
+        if warn_t > 0 and tools >= warn_t and not self._warned_tools:
+            self._warned_tools = True
+            msg = f"工具调用已达 {tools} 次（超过告警阈值 {warn_t} 次），请注意上下文膨胀与额度消耗"
+            with self._lock:
+                self.meta["limit_warning"] = msg
+            self.emit("status", title="⚠ 护栏告警：工具调用偏多", detail=msg, stderr_line=f"⚠ {msg}")
+
+        if warn_m > 0 and elapsed_min >= warn_m and not self._warned_minutes:
+            self._warned_minutes = True
+            msg = f"任务已连续运行 {int(elapsed_min)} 分钟（超过告警阈值 {warn_m} 分钟），请注意是否跑偏或消耗过多额度"
+            with self._lock:
+                self.meta["limit_warning"] = msg
+            self.emit("status", title="⚠ 护栏告警：运行耗时偏长", detail=msg, stderr_line=f"⚠ {msg}")
+
+        if auto_stop:
+            reason = ""
+            if max_t > 0 and tools >= max_t:
+                reason = f"自动熔断：工具调用次数达到上限（{tools}/{max_t} 次），已自动中止以防烧爆额度"
+            elif max_m > 0 and elapsed_min >= max_m:
+                reason = f"自动熔断：运行耗时达到上限（{int(elapsed_min)}/{max_m} 分钟），已自动中止以防烧爆额度"
+            if reason:
+                self._tripped_reason = reason
+                with self._lock:
+                    self.meta["limit_tripped"] = reason
+                self.emit("error", title="🛑 触发自动熔断", detail=reason, stderr_line=f"🛑 {reason}")
+                try:
+                    write_json_atomic_retry(self.cancel_path, {"requested_at": now, "by": "circuit-breaker", "reason": reason})
+                except OSError:
+                    pass
 
     def set_child_pid(self, pid: Optional[int]) -> None:
         with self._lock:
@@ -981,6 +1097,7 @@ class RunTracker:
             )
             self._flush_meta_locked(force=True)
         self._say_live(phase, force=True)
+        self.check_limits()
 
     def emit_tool_update(self, tool_id: str, status: str = "", title: str = "", detail: str = "") -> None:
         with self._lock:
@@ -1245,6 +1362,8 @@ class CodexStreamParser:
         self.session_id = ""
         self.last_message = ""
         self.error_text = ""
+        self.turn_failed = False
+        self.turn_completed = False
 
     def feed_line(self, line: str) -> None:
         stripped = line.strip()
@@ -1273,6 +1392,7 @@ class CodexStreamParser:
                 self.tracker.emit("status", title="开始新一轮推理", status="thinking", phase="Codex 思考中…")
             return
         if ev_type == "turn.completed":
+            self.turn_completed = True
             usage = obj.get("usage") or {}
             if isinstance(usage, dict) and self.tracker:
                 self.tracker.emit_usage(
@@ -1284,6 +1404,8 @@ class CodexStreamParser:
                 )
             return
         if ev_type in ("turn.failed", "error"):
+            if ev_type == "turn.failed":
+                self.turn_failed = True
             err = obj.get("error")
             msg = str(err.get("message") if isinstance(err, dict) else (obj.get("message") or err or ""))
             if msg:
