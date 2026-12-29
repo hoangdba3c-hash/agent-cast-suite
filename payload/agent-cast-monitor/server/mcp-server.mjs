@@ -20,6 +20,14 @@ import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
+let DatabaseSync = null
+try {
+  const mod = await import('node:sqlite')
+  DatabaseSync = mod.DatabaseSync || null
+} catch {
+  DatabaseSync = null
+}
+
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const APP_URI = 'ui://agent-cast-monitor/app.html'
 const SUPPORTED_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
@@ -195,12 +203,12 @@ function formatModelLabel(rawId) {
 
 function readConfigMembers() {
   const raw = readJsonSafe(getConfigPath())
-  if (!raw || typeof raw !== 'object' || !raw.members) return []
-  const tested = raw.tested || {}
+  const members = raw && typeof raw === 'object' && raw.members ? raw.members : {}
+  const tested = raw && typeof raw === 'object' && raw.tested ? raw.tested : {}
   const cache = readJsonSafe(getModelsCachePath()) || {}
   const codexDef = readCodexDefaults()
   const codexCat = readCodexModelsCatalog()
-  return Object.entries(raw.members).map(([id, m]) => {
+  const out = Object.entries(members).map(([id, m]) => {
     const t = tested[id] || {}
     const c = cache[id] || {}
     const kind = (m && m.kind) || ''
@@ -231,6 +239,31 @@ function readConfigMembers() {
       why: t.why || '',
     }
   })
+  const wg = getWebGptBridgeInfo()
+  if (wg) {
+    out.push({
+      id: 'web-gpt',
+      short: '网页版 GPT',
+      label: '网页版 GPT (四端互通)',
+      kind: 'web-gpt',
+      model: 'ChatGPT Web (Edge 套餐)',
+      effort: '',
+      detected_model: 'ChatGPT Web (Edge 套餐)',
+      detected_effort: '',
+      cached_models: ['ChatGPT Web (Edge 套餐)'],
+      cached_model_items: [{ id: 'ChatGPT Web (Edge 套餐)', label: 'ChatGPT Web (已配对 Edge 网页套餐)' }],
+      cached_efforts: [],
+      cache_updated_at: wg.heartbeat || null,
+      answers: Boolean(wg.online),
+      writes: false,
+      why: wg.online
+        ? `Edge 桥接在线 · 已收录 ${wg.total_jobs} 条四端互通记录`
+        : `Edge 桥接未在线 · 已收录 ${wg.total_jobs} 条历史记录（请保持配对 Edge 打开）`,
+      read_only: true,
+      bridge_online: Boolean(wg.online),
+    })
+  }
+  return out
 }
 
 function readFullConfig() {
@@ -246,6 +279,9 @@ function readFullConfig() {
 }
 
 function updateMemberModelConfig(member, scene = 'global', model = undefined, effort = undefined) {
+  if (member === 'web-gpt') {
+    return { ok: false, error: '网页版 GPT 使用已配对 Edge 浏览器的当前套餐，请在 Edge 网页端切换模型' }
+  }
   const cfgPath = getConfigPath()
   const cfg = readJsonSafe(cfgPath)
   if (!cfg || !cfg.members || !cfg.members[member]) {
@@ -308,6 +344,17 @@ function findCastPy() {
 }
 
 function probeMemberModels(member) {
+  if (member === 'web-gpt') {
+    const wg = getWebGptBridgeInfo()
+    return Promise.resolve({
+      ok: true,
+      member: 'web-gpt',
+      models: ['ChatGPT Web (Edge 套餐)'],
+      efforts: [],
+      bridge: wg,
+      config: readFullConfig(),
+    })
+  }
   return new Promise((resolvePromise) => {
     const castPy = findCastPy()
     if (!castPy) return resolvePromise({ ok: false, error: '找不到 cast.py' })
@@ -390,32 +437,441 @@ function enrichMeta(raw) {
   return out
 }
 
-export function listRuns(limit = 50) {
-  const dir = getRunsDir()
-  if (!existsSync(dir)) return []
-  let names = []
-  try {
-    names = readdirSync(dir)
-  } catch {
-    return []
-  }
-  const items = []
-  for (const name of names) {
-    if (!isValidRunId(name)) continue
-    const raw = readJsonSafe(join(dir, name, 'meta.json'))
-    if (raw && typeof raw === 'object') {
-      items.push(enrichMeta(raw))
+// ---------- Web GPT (四端互通) read-only relay adapter ----------
+
+const WEB_GPT_PREFIX = 'webgpt-'
+const WEB_GPT_CALLER_MAP = {
+  agy: ['antigravity', 'Antigravity'],
+  antigravity: ['antigravity', 'Antigravity'],
+  codex: ['codex', 'Codex'],
+  dsh: ['dsh', 'DeepSeek Harness'],
+  deepseek: ['dsh', 'DeepSeek Harness'],
+  claude: ['claude', 'Claude Code'],
+}
+const WEB_GPT_REASON_ZH = {
+  quota_unconfirmed: '发送前未确认网页套餐额度（quota_unconfirmed）',
+  login_required: 'Edge 网页版 ChatGPT 需要登录（login_required）',
+  invalid_reply: '网页回复格式校验未通过（invalid_reply）',
+  page_changed: '网页标签页发生变化（page_changed）',
+  timeout: '等待网页版 GPT 回复超时（timeout）',
+  need_info: '网页版 GPT 要求补充信息（need_info）',
+  blocked: '网页版 GPT 标记受阻（blocked）',
+}
+
+function getWebGptConfigPath() {
+  return join(homedir(), '.config', 'agent-cast', 'web-gpt.json')
+}
+
+function resolveWebGptPaths() {
+  let dbPath = String(process.env.AGENT_CAST_WEB_GPT_DB || '').trim()
+  let delDir = String(process.env.AGENT_CAST_WEB_GPT_DELEGATED_DIR || '').trim()
+  if (!dbPath) {
+    const cfg = readJsonSafe(getWebGptConfigPath())
+    if (cfg && typeof cfg === 'object') {
+      dbPath = String(cfg.db_path || '').trim()
+      if (!delDir) delDir = String(cfg.delegated_dir || '').trim()
     }
   }
+  if (dbPath && !delDir) {
+    const cand = resolve(dirname(dbPath), '..', '..', 'delegated-v3')
+    if (existsSync(cand)) delDir = cand
+  }
+  return { dbPath, delDir }
+}
+
+function openWebGptDbRo(dbPath) {
+  if (!DatabaseSync || !dbPath || !existsSync(dbPath)) return null
+  try {
+    return new DatabaseSync(dbPath, { readOnly: true })
+  } catch {
+    return null
+  }
+}
+
+function readWebGptDelegated(delDir, kfId) {
+  const out = {}
+  if (!delDir || !kfId) return out
+  const kdir = join(delDir, kfId)
+  if (!existsSync(kdir)) return out
+  for (const name of ['started', 'attempt', 'sent', 'receipt']) {
+    const data = readJsonSafe(join(kdir, `${name}.json`))
+    if (data && typeof data === 'object') out[name] = data
+  }
+  return out
+}
+
+function mapWebGptStatus(rawStatus, reason) {
+  const st = String(rawStatus || '').trim().toLowerCase()
+  const rsn = String(reason || '').trim()
+  const rsnZh = rsn ? (WEB_GPT_REASON_ZH[rsn] || rsn) : ''
+  if (st === 'queued' || st === 'pending' || st === 'new') {
+    return ['starting', 'init', '已入队，等待 Edge 扩展领单', '']
+  }
+  if (st === 'claimed' || st === 'sending' || st === 'sent' || st === 'running' || st === 'waiting' || st === 'in_progress') {
+    return ['running', 'thinking', '网页版 GPT 正在思考与生成回复', '']
+  }
+  if (st === 'done') return ['completed', 'done', '已回收网页版 GPT 回执', '']
+  if (st === 'need_info') {
+    return ['warning', 'done', '需要补充信息（need_info）', rsnZh || '网页版 GPT 要求补充信息，尚未通过（need_info）']
+  }
+  if (st === 'cancelled' || st === 'canceled') return ['cancelled', 'done', '任务已取消', rsnZh || '任务已取消']
+  if (st === 'timeout' || st === 'timed_out') return ['timeout', 'done', '等待网页版 GPT 回复超时', rsnZh || '等待网页版 GPT 回复超时']
+  return ['failed', 'done', `执行失败（${st || 'failed'}）`, rsnZh || `网页版 GPT 任务失败（${st || 'unknown'}）`]
+}
+
+function formatWebGptAnswer(kfId, webId, version, callerLabel, rawStatus, reason, resultObj, localVerified) {
+  const lines = []
+  lines.push(`### 网页版 GPT 四端互通回执 · \`${kfId || webId}\``)
+  const bits = [`发起端：**${callerLabel}**`, `网页编号：\`${webId}\``]
+  if (version) bits.push(`版本：\`${version}\``)
+  bits.push(`状态：\`${rawStatus}\``)
+  if (localVerified === true) bits.push('本地复算：**已核验通过**')
+  else if (localVerified === false) bits.push('本地复算：未启用/待核验')
+  lines.push(bits.join(' · '))
+  lines.push('')
+  if (reason) {
+    lines.push(`> **原因**：${WEB_GPT_REASON_ZH[reason] || reason}`)
+    lines.push('')
+  }
+  if (resultObj && typeof resultObj === 'object') {
+    const summary = String(resultObj.summary || '').trim()
+    if (summary) {
+      lines.push('#### 摘要', summary, '')
+    }
+    if (Array.isArray(resultObj.findings) && resultObj.findings.length) {
+      lines.push(`#### 发现问题（${resultObj.findings.length} 项）`)
+      resultObj.findings.forEach((item, idx) => {
+        if (item && typeof item === 'object') {
+          const sev = String(item.severity || 'info').toUpperCase()
+          const loc = String(item.location || '').trim()
+          const issue = String(item.issue || '').trim()
+          const ce = String(item.counterexample || '').trim()
+          const chk = String(item.local_check || '').trim()
+          lines.push(`${idx + 1}. **[${sev}]** ${loc ? `\`${loc}\` — ` : ''}${issue || '(无描述)'}`)
+          if (ce) lines.push(`   - 反例：${ce}`)
+          if (chk) lines.push(`   - 建议核查：${chk}`)
+        } else {
+          lines.push(`${idx + 1}. ${String(item)}`)
+        }
+      })
+      lines.push('')
+    }
+    if (Array.isArray(resultObj.missing_info) && resultObj.missing_info.length) {
+      lines.push(`#### 缺失信息（${resultObj.missing_info.length} 项）`)
+      for (const m of resultObj.missing_info) lines.push(`- ${String(m)}`)
+      lines.push('')
+    }
+    const untested = String(resultObj.untested || '').trim()
+    if (untested) {
+      lines.push('#### 未测边界', untested)
+    }
+  }
+  return lines.join('\n').trim()
+}
+
+function buildWebGptMeta(row, bridgeHb, delDir) {
+  const now = Date.now() / 1000
+  const webId = String(row.id || '')
+  const kfId = String(row.kf || '')
+  const src = String(row.source || '').trim().toLowerCase()
+  const version = String(row.version || '')
+  const rawStatus = String(row.status || 'unknown')
+  const reason = String(row.reason || '').trim()
+  let created = row.created != null ? Number(row.created) : null
+  const updated = row.updated != null ? Number(row.updated) : (created || now)
+
+  const delData = readWebGptDelegated(delDir, kfId)
+  const startedRec = delData.started || {}
+  const receiptRec = delData.receipt || {}
+  if (!created && typeof startedRec.time === 'number') created = startedRec.time
+  const startedAt = created || updated
+
+  let resultObj = null
+  if (row.result) {
+    try {
+      const parsed = JSON.parse(row.result)
+      if (parsed && typeof parsed === 'object') resultObj = parsed
+    } catch {}
+  }
+  if (!resultObj && receiptRec.result && typeof receiptRec.result === 'object') {
+    resultObj = receiptRec.result
+  }
+
+  const localVerified = Object.prototype.hasOwnProperty.call(receiptRec, 'local_verified') ? receiptRec.local_verified : null
+  const [callerId, callerLabel] = WEB_GPT_CALLER_MAP[src] || [src || 'web-gpt-relay', src || '知识工厂四端互通']
+  const [status, stage, phase, errMsg] = mapWebGptStatus(rawStatus, reason)
+  const bridgeOnline = Boolean(bridgeHb != null && (now - bridgeHb) <= 120)
+
+  const summaryText = resultObj && typeof resultObj.summary === 'string' ? resultObj.summary.trim() : ''
+  const findingsCnt = resultObj && Array.isArray(resultObj.findings) ? resultObj.findings.length : 0
+  const previewParts = []
+  if (kfId) previewParts.push(`[${kfId}]`)
+  if (version) previewParts.push(version)
+  if (summaryText) previewParts.push(summaryText)
+  else if (errMsg) previewParts.push(errMsg)
+  const taskPreview = (previewParts.join(' · ') || `网页版 GPT 任务 ${webId}`).slice(0, 260)
+
+  const active = ACTIVE_STATUSES.has(status)
+  const finishedAt = active ? null : updated
+  const elapsed = Math.max(0, Math.round(((finishedAt != null ? finishedAt : now) - startedAt) * 10) / 10)
+  const idleSec = active ? Math.max(0, Math.round((now - updated) * 10) / 10) : 0
+
+  const answerMd = formatWebGptAnswer(kfId, webId, version, callerLabel, rawStatus, reason, resultObj, localVerified)
+
+  const meta = {
+    run_id: WEB_GPT_PREFIX + webId,
+    member: 'web-gpt',
+    short: '网页版 GPT',
+    label: '网页版 GPT (四端互通)',
+    kind: 'web-gpt',
+    model: 'ChatGPT Web (Edge 套餐)',
+    effort: '',
+    scene: 'web-review',
+    scene_name: '四端互通复核',
+    caller: callerId,
+    caller_label: callerLabel,
+    folder: '知识工厂四端互通 (WebGptRelay)',
+    folder_name: '知识工厂 · 网页版 GPT',
+    task_preview: taskPreview,
+    status,
+    stage,
+    phase: phase + (findingsCnt ? ` · 发现 ${findingsCnt} 项` : ''),
+    active,
+    stalled: Boolean(active && idleSec >= 120),
+    started_at: startedAt,
+    updated_at: updated,
+    last_activity_at: updated,
+    finished_at: finishedAt,
+    elapsed_sec: elapsed,
+    idle_sec: idleSec,
+    tool_count: (!active || (rawStatus !== 'queued' && rawStatus !== 'pending')) ? 1 : 0,
+    changed_files: [],
+    error: errMsg,
+    answer_preview: answerMd.slice(0, 400),
+    usage: {},
+    kf_task_id: kfId,
+    web_task_id: webId,
+    web_version: version,
+    web_gpt_status: rawStatus,
+    local_verified: localVerified,
+    bridge_online: bridgeOnline,
+    bridge_heartbeat: bridgeHb,
+    read_only_external: true,
+  }
+  return { meta, resultObj, delData, answerMd }
+}
+
+function getWebGptBridgeInfo() {
+  const { dbPath } = resolveWebGptPaths()
+  const db = openWebGptDbRo(dbPath)
+  if (!db) return null
+  try {
+    const hbRow = db.prepare('SELECT extension, heartbeat FROM bridge LIMIT 1').get()
+    const totalRow = db.prepare('SELECT COUNT(*) AS c FROM jobs').get()
+    const activeRow = db.prepare(
+      "SELECT COUNT(*) AS c FROM jobs WHERE lower(status) IN ('queued','pending','claimed','sending','sent','running','waiting')"
+    ).get()
+    const hb = hbRow && hbRow.heartbeat != null ? Number(hbRow.heartbeat) : null
+    const online = Boolean(hb != null && (Date.now() / 1000 - hb) <= 120)
+    return {
+      configured: true,
+      db_path: dbPath,
+      online,
+      heartbeat: hb,
+      total_jobs: Number(totalRow?.c || 0),
+      active_jobs: Number(activeRow?.c || 0),
+    }
+  } catch {
+    return null
+  } finally {
+    try { db.close() } catch {}
+  }
+}
+
+function listWebGptRuns(limit = 40) {
+  const { dbPath, delDir } = resolveWebGptPaths()
+  const db = openWebGptDbRo(dbPath)
+  if (!db) return []
+  try {
+    const hbRow = db.prepare('SELECT heartbeat FROM bridge LIMIT 1').get()
+    const bridgeHb = hbRow && hbRow.heartbeat != null ? Number(hbRow.heartbeat) : null
+    const rows = db.prepare(
+      `SELECT j.id, j.status, j.deadline, j.reason, j.result, j.updated,
+              k.kf, k.source, k.version, k.created
+       FROM jobs j
+       LEFT JOIN kf_reviews k ON k.web_id = j.id
+       ORDER BY COALESCE(j.updated, k.created, 0) DESC
+       LIMIT ?`
+    ).all(Math.max(1, Number(limit) || 40))
+    return rows.map((row) => buildWebGptMeta(row, bridgeHb, delDir).meta)
+  } catch {
+    return []
+  } finally {
+    try { db.close() } catch {}
+  }
+}
+
+function readWebGptRun(runId, afterSeq = 0, maxEvents = 350, includeAnswer = false) {
+  if (!runId.startsWith(WEB_GPT_PREFIX)) return null
+  const webId = runId.slice(WEB_GPT_PREFIX.length)
+  if (!webId) return null
+  const { dbPath, delDir } = resolveWebGptPaths()
+  const db = openWebGptDbRo(dbPath)
+  if (!db) return null
+  try {
+    const hbRow = db.prepare('SELECT heartbeat FROM bridge LIMIT 1').get()
+    const bridgeHb = hbRow && hbRow.heartbeat != null ? Number(hbRow.heartbeat) : null
+    const row = db.prepare(
+      `SELECT j.id, j.status, j.deadline, j.reason, j.result, j.updated,
+              k.kf, k.source, k.version, k.created
+       FROM jobs j
+       LEFT JOIN kf_reviews k ON k.web_id = j.id
+       WHERE j.id = ?
+       LIMIT 1`
+    ).get(webId)
+    if (!row) return null
+    const { meta, resultObj, delData, answerMd } = buildWebGptMeta(row, bridgeHb, delDir)
+    const kfId = meta.kf_task_id || ''
+    const version = meta.web_version || ''
+    const callerLabel = meta.caller_label || '知识工厂'
+    const reason = String(row.reason || '').trim()
+
+    const allEvents = []
+    let seq = 0
+    const addEv = (type, title, detail = '', ts = meta.started_at) => {
+      seq += 1
+      allEvents.push({ seq, ts: ts || meta.started_at, type, title, detail })
+    }
+
+    addEv(
+      'status',
+      `发起端 ${callerLabel} 派发网页版 GPT 工单`,
+      `工单号：${kfId || '—'} · 网页编号：${webId}${version ? ` · 版本：${version}` : ''}`,
+      meta.started_at,
+    )
+
+    const attempt = delData.attempt || {}
+    const doctor = attempt.doctor && typeof attempt.doctor === 'object' ? attempt.doctor : {}
+    if (Object.keys(doctor).length || bridgeHb != null) {
+      const edgeOk = Object.prototype.hasOwnProperty.call(doctor, 'edge_connected') ? doctor.edge_connected : meta.bridge_online
+      addEv(
+        'tool_start',
+        'Edge 网页桥接派单',
+        `Edge 连接：${edgeOk ? '正常' : '未在线'} · 套餐校验：${doctor.quota || '发送前页面核对'}`,
+        typeof attempt.time === 'number' ? attempt.time : meta.started_at,
+      )
+    }
+
+    if (resultObj && typeof resultObj === 'object') {
+      const summary = String(resultObj.summary || '').trim()
+      const findings = Array.isArray(resultObj.findings) ? resultObj.findings : []
+      const missing = Array.isArray(resultObj.missing_info) ? resultObj.missing_info : []
+      addEv(
+        'message',
+        `网页版 GPT 返回结构化回执（发现 ${findings.length} 项 · 缺失 ${missing.length} 项）`,
+        summary || '已收到结构化回执，详见右侧「最终输出」标签。',
+        meta.updated_at,
+      )
+    }
+
+    if (meta.active) {
+      addEv('status', meta.phase, 'Edge 扩展正在处理或等待网页版 GPT 生成回复…', meta.updated_at)
+    } else if (meta.status === 'completed') {
+      const lvTxt = meta.local_verified === true ? '（本地复算已核验）' : '（已回收回执）'
+      addEv('done', `已完成 ${lvTxt}`, meta.phase || '', meta.updated_at)
+    } else {
+      addEv('error', meta.phase, meta.error || reason, meta.updated_at)
+    }
+
+    const startAfter = Number(afterSeq) || 0
+    const filtered = allEvents.filter((e) => e.seq > startAfter)
+    const hasMore = filtered.length > maxEvents
+    const events = filtered.slice(0, maxEvents)
+    const lastSeq = events.length ? events[events.length - 1].seq : startAfter
+    const out = { meta, events, last_seq: lastSeq, has_more: hasMore }
+    if (includeAnswer) out.answer = answerMd
+    return out
+  } catch {
+    return null
+  } finally {
+    try { db.close() } catch {}
+  }
+}
+
+function readWebGptRawLog(runId) {
+  if (!runId.startsWith(WEB_GPT_PREFIX)) return { ok: false, error: '无效的网页版 GPT 记录编号', text: '', log_path: '' }
+  const webId = runId.slice(WEB_GPT_PREFIX.length)
+  const { dbPath, delDir } = resolveWebGptPaths()
+  const db = openWebGptDbRo(dbPath)
+  if (!db) return { ok: false, error: '网页版 GPT 状态库不可用', text: '', log_path: dbPath }
+  try {
+    const row = db.prepare(
+      `SELECT j.id, j.status, j.deadline, j.reason, j.result, j.updated,
+              k.kf, k.source, k.version, k.created
+       FROM jobs j
+       LEFT JOIN kf_reviews k ON k.web_id = j.id
+       WHERE j.id = ?
+       LIMIT 1`
+    ).get(webId)
+    if (!row) return { ok: false, error: '找不到该网页版 GPT 任务记录', text: '', log_path: dbPath }
+    const kfId = String(row.kf || '')
+    let parsedRes = null
+    if (row.result) {
+      try { parsedRes = JSON.parse(row.result) } catch {}
+    }
+    const payload = {
+      kf_task_id: kfId,
+      web_task_id: webId,
+      source: row.source,
+      version: row.version,
+      status: row.status,
+      reason: row.reason,
+      created: row.created,
+      updated: row.updated,
+      result: parsedRes,
+      delegated_v3: readWebGptDelegated(delDir, kfId),
+    }
+    const text = JSON.stringify(payload, null, 2)
+    return { ok: true, text, log_path: `${dbPath}#${webId}`, truncated: false, size: Buffer.byteLength(text, 'utf8') }
+  } catch (err) {
+    return { ok: false, error: err.message, text: '', log_path: dbPath }
+  } finally {
+    try { db.close() } catch {}
+  }
+}
+
+export function listRuns(limit = 50) {
+  const dir = getRunsDir()
+  const items = []
+  if (existsSync(dir)) {
+    let names = []
+    try {
+      names = readdirSync(dir)
+    } catch {
+      names = []
+    }
+    for (const name of names) {
+      if (!isValidRunId(name)) continue
+      const raw = readJsonSafe(join(dir, name, 'meta.json'))
+      if (raw && typeof raw === 'object') {
+        items.push(enrichMeta(raw))
+      }
+    }
+  }
+  const lim = Math.max(1, Number(limit) || 50)
+  items.push(...listWebGptRuns(lim))
   items.sort((a, b) => {
     if (a.active !== b.active) return a.active ? -1 : 1
     return Number(b.started_at || 0) - Number(a.started_at || 0)
   })
-  return items.slice(0, Math.max(1, Number(limit) || 50))
+  return items.slice(0, lim)
 }
 
 export function readRun(runId, afterSeq = 0, maxEvents = 350, includeAnswer = false) {
   if (!isValidRunId(runId)) return null
+  if (runId.startsWith(WEB_GPT_PREFIX)) {
+    return readWebGptRun(runId, afterSeq, maxEvents, includeAnswer)
+  }
   const rdir = join(getRunsDir(), runId)
   const raw = readJsonSafe(join(rdir, 'meta.json'))
   if (!raw || typeof raw !== 'object') return null
@@ -466,6 +922,9 @@ export function readRun(runId, afterSeq = 0, maxEvents = 350, includeAnswer = fa
 }
 
 export function readRawLog(runId, tailBytes = 65536) {
+  if (String(runId || '').startsWith(WEB_GPT_PREFIX)) {
+    return readWebGptRawLog(runId)
+  }
   const data = readRun(runId, 1e9, 0, false)
   if (!data) return { ok: false, error: '找不到该运行记录', text: '', log_path: '' }
   const logPath = String(data.meta.log_path || '')
@@ -490,6 +949,9 @@ export function readRawLog(runId, tailBytes = 65536) {
 
 export function requestCancel(runId) {
   if (!isValidRunId(runId)) return { ok: false, error: '无效的 run_id' }
+  if (runId.startsWith(WEB_GPT_PREFIX)) {
+    return { ok: false, error: '网页版 GPT 任务由知识工厂四端互通只读监控，请在四端互通或 Edge 中操作' }
+  }
   const rdir = join(getRunsDir(), runId)
   const raw = readJsonSafe(join(rdir, 'meta.json'))
   if (!raw) return { ok: false, error: '找不到该运行记录' }
@@ -523,6 +985,9 @@ export function requestCancel(runId) {
 
 export function deleteRun(runId) {
   if (!isValidRunId(runId)) return { ok: false, error: '无效的 run_id' }
+  if (runId.startsWith(WEB_GPT_PREFIX)) {
+    return { ok: false, error: '网页版 GPT 记录来自知识工厂数据库（只读），不支持从监控器删除' }
+  }
   const rdir = join(getRunsDir(), runId)
   if (!existsSync(rdir)) return { ok: false, error: '记录不存在' }
   const raw = readJsonSafe(join(rdir, 'meta.json'))
@@ -540,6 +1005,7 @@ export function deleteRun(runId) {
 export function clearFinishedRuns() {
   let removed = 0
   for (const r of listRuns(300)) {
+    if (r.read_only_external) continue
     if (!r.active) {
       const res = deleteRun(r.run_id)
       if (res.ok) removed += 1

@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1767,6 +1768,488 @@ def _validate_run_id(run_id: str) -> bool:
     return bool(run_id and SAFE_ID_RE.match(run_id) and ".." not in run_id and "/" not in run_id and "\\" not in run_id)
 
 
+# ---------- Web GPT (四端互通) read-only relay adapter ----------
+
+WEB_GPT_PREFIX = "webgpt-"
+
+_WEB_GPT_CALLER_MAP = {
+    "agy": ("antigravity", "Antigravity"),
+    "antigravity": ("antigravity", "Antigravity"),
+    "codex": ("codex", "Codex"),
+    "dsh": ("dsh", "DeepSeek Harness"),
+    "deepseek": ("dsh", "DeepSeek Harness"),
+    "claude": ("claude", "Claude Code"),
+}
+
+_WEB_GPT_REASON_ZH = {
+    "quota_unconfirmed": "发送前未确认网页套餐额度（quota_unconfirmed）",
+    "login_required": "Edge 网页版 ChatGPT 需要登录（login_required）",
+    "invalid_reply": "网页回复格式校验未通过（invalid_reply）",
+    "page_changed": "网页标签页发生变化（page_changed）",
+    "timeout": "等待网页版 GPT 回复超时（timeout）",
+    "need_info": "网页版 GPT 要求补充信息（need_info）",
+    "blocked": "网页版 GPT 标记受阻（blocked）",
+}
+
+
+def web_gpt_config_path() -> str:
+    return os.path.join(os.path.expanduser("~"), ".config", "agent-cast", "web-gpt.json")
+
+
+def resolve_web_gpt_paths() -> tuple[str, str]:
+    db_path = (os.environ.get("AGENT_CAST_WEB_GPT_DB") or "").strip()
+    del_dir = (os.environ.get("AGENT_CAST_WEB_GPT_DELEGATED_DIR") or "").strip()
+    if not db_path:
+        cfg_p = web_gpt_config_path()
+        if os.path.isfile(cfg_p):
+            try:
+                with open(cfg_p, encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    db_path = str(raw.get("db_path") or "").strip()
+                    if not del_dir:
+                        del_dir = str(raw.get("delegated_dir") or "").strip()
+            except (OSError, ValueError):
+                pass
+    if db_path and not del_dir:
+        # .../state/edge/browser-v21/web.sqlite3 -> .../state/delegated-v3
+        cand = os.path.normpath(os.path.join(os.path.dirname(db_path), "..", "..", "delegated-v3"))
+        if os.path.isdir(cand):
+            del_dir = cand
+    return db_path, del_dir
+
+
+def _open_web_gpt_db_ro(db_path: str) -> Optional[sqlite3.Connection]:
+    if not db_path or not os.path.isfile(db_path):
+        return None
+    try:
+        uri = "file:" + urllib.parse.quote(os.path.abspath(db_path).replace("\\", "/"), safe="/:") + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=1.5)
+        con.row_factory = sqlite3.Row
+        return con
+    except sqlite3.Error:
+        return None
+
+
+def _read_web_gpt_delegated(del_dir: str, kf_id: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not del_dir or not kf_id:
+        return out
+    kdir = os.path.join(del_dir, kf_id)
+    if not os.path.isdir(kdir):
+        return out
+    for name in ("started", "attempt", "sent", "receipt"):
+        fpath = os.path.join(kdir, f"{name}.json")
+        if os.path.isfile(fpath):
+            try:
+                with open(fpath, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    out[name] = data
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def _map_web_gpt_status(raw_status: str, reason: str) -> tuple[str, str, str, str]:
+    st = (raw_status or "").strip().lower()
+    rsn = (reason or "").strip()
+    rsn_zh = _WEB_GPT_REASON_ZH.get(rsn, rsn) if rsn else ""
+    if st in ("queued", "pending", "new"):
+        return "starting", "init", "已入队，等待 Edge 扩展领单", ""
+    if st in ("claimed", "sending", "sent", "running", "waiting", "in_progress"):
+        return "running", "thinking", "网页版 GPT 正在思考与生成回复", ""
+    if st == "done":
+        return "completed", "done", "已回收网页版 GPT 回执", ""
+    if st == "need_info":
+        return "warning", "done", "需要补充信息（need_info）", rsn_zh or "网页版 GPT 要求补充信息，尚未通过（need_info）"
+    if st in ("cancelled", "canceled"):
+        return "cancelled", "done", "任务已取消", rsn_zh or "任务已取消"
+    if st in ("timeout", "timed_out"):
+        return "timeout", "done", "等待网页版 GPT 回复超时", rsn_zh or "等待网页版 GPT 回复超时"
+    return "failed", "done", f"执行失败（{st or 'failed'}）", rsn_zh or f"网页版 GPT 任务失败（{st or 'unknown'}）"
+
+
+def _format_web_gpt_answer(
+    kf_id: str,
+    web_id: str,
+    version: str,
+    caller_label: str,
+    raw_status: str,
+    reason: str,
+    result_obj: Optional[dict[str, Any]],
+    local_verified: Optional[bool],
+) -> str:
+    lines: list[str] = []
+    lines.append(f"### 网页版 GPT 四端互通回执 · `{kf_id or web_id}`")
+    meta_bits = [f"发起端：**{caller_label}**", f"网页编号：`{web_id}`"]
+    if version:
+        meta_bits.append(f"版本：`{version}`")
+    meta_bits.append(f"状态：`{raw_status}`")
+    if local_verified is True:
+        meta_bits.append("本地复算：**已核验通过**")
+    elif local_verified is False:
+        meta_bits.append("本地复算：未启用/待核验")
+    lines.append(" · ".join(meta_bits))
+    lines.append("")
+    if reason:
+        lines.append(f"> **原因**：{_WEB_GPT_REASON_ZH.get(reason, reason)}")
+        lines.append("")
+    if isinstance(result_obj, dict):
+        summary = str(result_obj.get("summary") or "").strip()
+        if summary:
+            lines.append("#### 摘要")
+            lines.append(summary)
+            lines.append("")
+        findings = result_obj.get("findings")
+        if isinstance(findings, list) and findings:
+            lines.append(f"#### 发现问题（{len(findings)} 项）")
+            for idx, item in enumerate(findings, 1):
+                if isinstance(item, dict):
+                    sev = str(item.get("severity") or "info").upper()
+                    loc = str(item.get("location") or "").strip()
+                    issue = str(item.get("issue") or "").strip()
+                    ce = str(item.get("counterexample") or "").strip()
+                    chk = str(item.get("local_check") or "").strip()
+                    head = f"{idx}. **[{sev}]** " + (f"`{loc}` — " if loc else "") + (issue or "(无描述)")
+                    lines.append(head)
+                    if ce:
+                        lines.append(f"   - 反例：{ce}")
+                    if chk:
+                        lines.append(f"   - 建议核查：{chk}")
+                else:
+                    lines.append(f"{idx}. {item}")
+            lines.append("")
+        missing = result_obj.get("missing_info")
+        if isinstance(missing, list) and missing:
+            lines.append(f"#### 缺失信息（{len(missing)} 项）")
+            for m in missing:
+                lines.append(f"- {m}")
+            lines.append("")
+        untested = str(result_obj.get("untested") or "").strip()
+        if untested:
+            lines.append("#### 未测边界")
+            lines.append(untested)
+    return "\n".join(lines).strip()
+
+
+def _build_web_gpt_meta(
+    row: sqlite3.Row,
+    bridge_hb: Optional[float],
+    del_dir: str,
+) -> tuple[dict[str, Any], Optional[dict[str, Any]], dict[str, Any]]:
+    now = time.time()
+    web_id = str(row["id"] or "")
+    kf_id = str(row["kf"] or "") if "kf" in row.keys() and row["kf"] else ""
+    src = str(row["source"] or "").strip().lower() if "source" in row.keys() and row["source"] else ""
+    version = str(row["version"] or "") if "version" in row.keys() and row["version"] else ""
+    raw_status = str(row["status"] or "unknown")
+    reason = str(row["reason"] or "").strip()
+    created = float(row["created"]) if "created" in row.keys() and row["created"] is not None else None
+    updated = float(row["updated"]) if row["updated"] is not None else (created or now)
+
+    del_data = _read_web_gpt_delegated(del_dir, kf_id)
+    started_rec = del_data.get("started") or {}
+    receipt_rec = del_data.get("receipt") or {}
+    if not created and isinstance(started_rec.get("time"), (int, float)):
+        created = float(started_rec["time"])
+    started_at = created or updated
+
+    result_obj: Optional[dict[str, Any]] = None
+    if row["result"]:
+        try:
+            parsed = json.loads(row["result"])
+            if isinstance(parsed, dict):
+                result_obj = parsed
+        except (ValueError, TypeError):
+            pass
+    if result_obj is None and isinstance(receipt_rec.get("result"), dict):
+        result_obj = receipt_rec["result"]
+
+    local_verified = receipt_rec.get("local_verified") if "local_verified" in receipt_rec else None
+    caller_id, caller_label = _WEB_GPT_CALLER_MAP.get(src, (src or "web-gpt-relay", src or "知识工厂四端互通"))
+    status, stage, phase, err_msg = _map_web_gpt_status(raw_status, reason)
+    bridge_online = bool(bridge_hb is not None and (now - bridge_hb) <= 120.0)
+
+    summary_text = ""
+    findings_cnt = 0
+    if isinstance(result_obj, dict):
+        summary_text = str(result_obj.get("summary") or "").strip()
+        if isinstance(result_obj.get("findings"), list):
+            findings_cnt = len(result_obj["findings"])
+
+    preview_parts = []
+    if kf_id:
+        preview_parts.append(f"[{kf_id}]")
+    if version:
+        preview_parts.append(version)
+    if summary_text:
+        preview_parts.append(summary_text)
+    elif err_msg:
+        preview_parts.append(err_msg)
+    task_preview = _truncate(" · ".join(preview_parts) or f"网页版 GPT 任务 {web_id}", 260)
+
+    active = status in ACTIVE_STATUSES
+    finished_at = None if active else updated
+    elapsed = max(0.0, round(((finished_at if finished_at is not None else now) - started_at), 1))
+    idle_sec = max(0.0, round(now - updated, 1)) if active else 0.0
+
+    answer_md = _format_web_gpt_answer(
+        kf_id, web_id, version, caller_label, raw_status, reason, result_obj, local_verified
+    )
+
+    meta: dict[str, Any] = {
+        "run_id": WEB_GPT_PREFIX + web_id,
+        "member": "web-gpt",
+        "short": "网页版 GPT",
+        "label": "网页版 GPT (四端互通)",
+        "kind": "web-gpt",
+        "model": "ChatGPT Web (Edge 套餐)",
+        "effort": "",
+        "scene": "web-review",
+        "scene_name": "四端互通复核",
+        "caller": caller_id,
+        "caller_label": caller_label,
+        "folder": "知识工厂四端互通 (WebGptRelay)",
+        "folder_name": "知识工厂 · 网页版 GPT",
+        "task_preview": task_preview,
+        "status": status,
+        "stage": stage,
+        "phase": phase + (f" · 发现 {findings_cnt} 项" if findings_cnt else ""),
+        "active": active,
+        "stalled": bool(active and idle_sec >= 120.0),
+        "started_at": started_at,
+        "updated_at": updated,
+        "last_activity_at": updated,
+        "finished_at": finished_at,
+        "elapsed_sec": elapsed,
+        "idle_sec": idle_sec,
+        "tool_count": 1 if (not active or raw_status not in ("queued", "pending")) else 0,
+        "changed_files": [],
+        "error": err_msg,
+        "answer_preview": _truncate(answer_md, 400),
+        "usage": {},
+        "kf_task_id": kf_id,
+        "web_task_id": web_id,
+        "web_version": version,
+        "web_gpt_status": raw_status,
+        "local_verified": local_verified,
+        "bridge_online": bridge_online,
+        "bridge_heartbeat": bridge_hb,
+        "read_only_external": True,
+    }
+    return meta, result_obj, del_data
+
+
+def get_web_gpt_bridge_info() -> Optional[dict[str, Any]]:
+    db_path, _ = resolve_web_gpt_paths()
+    con = _open_web_gpt_db_ro(db_path)
+    if not con:
+        return None
+    try:
+        hb_row = con.execute("SELECT extension, heartbeat FROM bridge LIMIT 1").fetchone()
+        total = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        active = con.execute(
+            "SELECT COUNT(*) FROM jobs WHERE lower(status) IN ('queued','pending','claimed','sending','sent','running','waiting')"
+        ).fetchone()[0]
+        hb = float(hb_row["heartbeat"]) if hb_row and hb_row["heartbeat"] is not None else None
+        online = bool(hb is not None and (time.time() - hb) <= 120.0)
+        return {
+            "configured": True,
+            "db_path": db_path,
+            "online": online,
+            "heartbeat": hb,
+            "total_jobs": int(total or 0),
+            "active_jobs": int(active or 0),
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+
+
+def list_web_gpt_runs(limit: int = 40) -> list[dict[str, Any]]:
+    db_path, del_dir = resolve_web_gpt_paths()
+    con = _open_web_gpt_db_ro(db_path)
+    if not con:
+        return []
+    try:
+        hb_row = con.execute("SELECT heartbeat FROM bridge LIMIT 1").fetchone()
+        bridge_hb = float(hb_row["heartbeat"]) if hb_row and hb_row["heartbeat"] is not None else None
+        rows = con.execute(
+            """
+            SELECT j.id, j.status, j.deadline, j.reason, j.result, j.updated,
+                   k.kf, k.source, k.version, k.created
+            FROM jobs j
+            LEFT JOIN kf_reviews k ON k.web_id = j.id
+            ORDER BY COALESCE(j.updated, k.created, 0) DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            meta, _, _ = _build_web_gpt_meta(row, bridge_hb, del_dir)
+            out.append(meta)
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        con.close()
+
+
+def read_web_gpt_run(
+    run_id: str,
+    *,
+    after_seq: int = 0,
+    max_events: int = 400,
+    include_answer: bool = False,
+) -> Optional[dict[str, Any]]:
+    if not run_id.startswith(WEB_GPT_PREFIX):
+        return None
+    web_id = run_id[len(WEB_GPT_PREFIX) :]
+    if not web_id:
+        return None
+    db_path, del_dir = resolve_web_gpt_paths()
+    con = _open_web_gpt_db_ro(db_path)
+    if not con:
+        return None
+    try:
+        hb_row = con.execute("SELECT heartbeat FROM bridge LIMIT 1").fetchone()
+        bridge_hb = float(hb_row["heartbeat"]) if hb_row and hb_row["heartbeat"] is not None else None
+        row = con.execute(
+            """
+            SELECT j.id, j.status, j.deadline, j.reason, j.result, j.updated,
+                   k.kf, k.source, k.version, k.created
+            FROM jobs j
+            LEFT JOIN kf_reviews k ON k.web_id = j.id
+            WHERE j.id = ?
+            LIMIT 1
+            """,
+            (web_id,),
+        ).fetchone()
+        if not row:
+            return None
+        meta, result_obj, del_data = _build_web_gpt_meta(row, bridge_hb, del_dir)
+        kf_id = meta.get("kf_task_id") or ""
+        version = meta.get("web_version") or ""
+        caller_label = meta.get("caller_label") or "知识工厂"
+        raw_status = meta.get("web_gpt_status") or ""
+        reason = str(row["reason"] or "").strip()
+
+        all_events: list[dict[str, Any]] = []
+        seq = 0
+
+        def _add(ev_type: str, title: str, detail: str = "", ts: Optional[float] = None, extra: Optional[dict[str, Any]] = None) -> None:
+            nonlocal seq
+            seq += 1
+            ev = {"seq": seq, "ts": ts or meta["started_at"], "type": ev_type, "title": title, "detail": detail}
+            if extra:
+                ev.update(extra)
+            all_events.append(ev)
+
+        _add(
+            "status",
+            f"发起端 {caller_label} 派发网页版 GPT 工单",
+            f"工单号：{kf_id or '—'} · 网页编号：{web_id}" + (f" · 版本：{version}" if version else ""),
+            meta["started_at"],
+        )
+
+        attempt = del_data.get("attempt") or {}
+        doctor = attempt.get("doctor") if isinstance(attempt.get("doctor"), dict) else {}
+        if doctor or bridge_hb is not None:
+            edge_ok = doctor.get("edge_connected", meta.get("bridge_online"))
+            _add(
+                "tool_start",
+                "Edge 网页桥接派单",
+                f"Edge 连接：{'正常' if edge_ok else '未在线'} · 套餐校验：{doctor.get('quota') or '发送前页面核对'}",
+                float(attempt.get("time") or meta["started_at"]),
+            )
+
+        if isinstance(result_obj, dict):
+            summary = str(result_obj.get("summary") or "").strip()
+            findings = result_obj.get("findings") if isinstance(result_obj.get("findings"), list) else []
+            missing = result_obj.get("missing_info") if isinstance(result_obj.get("missing_info"), list) else []
+            _add(
+                "message",
+                f"网页版 GPT 返回结构化回执（发现 {len(findings)} 项 · 缺失 {len(missing)} 项）",
+                summary or "已收到结构化回执，详见右侧「最终输出」标签。",
+                meta["updated_at"],
+            )
+
+        if meta["active"]:
+            _add("status", meta["phase"], "Edge 扩展正在处理或等待网页版 GPT 生成回复…", meta["updated_at"])
+        elif meta["status"] == "completed":
+            lv_txt = "（本地复算已核验）" if meta.get("local_verified") is True else "（已回收回执）"
+            _add("done", f"已完成 {lv_txt}", meta.get("phase") or "", meta["updated_at"])
+        else:
+            _add("error", meta["phase"], meta.get("error") or reason, meta["updated_at"])
+
+        filtered = [e for e in all_events if int(e["seq"]) > after_seq]
+        has_more = len(filtered) > max_events
+        events = filtered[:max_events]
+        last_seq = max([after_seq] + [int(e["seq"]) for e in events]) if events else after_seq
+
+        out: dict[str, Any] = {
+            "meta": meta,
+            "events": events,
+            "last_seq": last_seq,
+            "has_more": has_more,
+        }
+        if include_answer:
+            out["answer"] = _format_web_gpt_answer(
+                kf_id, web_id, version, caller_label, raw_status, reason, result_obj, meta.get("local_verified")
+            )
+        return out
+    except sqlite3.Error:
+        return None
+    finally:
+        con.close()
+
+
+def read_web_gpt_raw_log(run_id: str) -> dict[str, Any]:
+    if not run_id.startswith(WEB_GPT_PREFIX):
+        return {"ok": False, "error": "无效的网页版 GPT 记录编号", "text": "", "log_path": ""}
+    web_id = run_id[len(WEB_GPT_PREFIX) :]
+    db_path, del_dir = resolve_web_gpt_paths()
+    con = _open_web_gpt_db_ro(db_path)
+    if not con:
+        return {"ok": False, "error": "网页版 GPT 状态库不可用", "text": "", "log_path": db_path}
+    try:
+        row = con.execute(
+            """
+            SELECT j.id, j.status, j.deadline, j.reason, j.result, j.updated,
+                   k.kf, k.source, k.version, k.created
+            FROM jobs j
+            LEFT JOIN kf_reviews k ON k.web_id = j.id
+            WHERE j.id = ?
+            LIMIT 1
+            """,
+            (web_id,),
+        ).fetchone()
+        if not row:
+            return {"ok": False, "error": "找不到该网页版 GPT 任务记录", "text": "", "log_path": db_path}
+        kf_id = str(row["kf"] or "") if row["kf"] else ""
+        payload = {
+            "kf_task_id": kf_id,
+            "web_task_id": web_id,
+            "source": row["source"],
+            "version": row["version"],
+            "status": row["status"],
+            "reason": row["reason"],
+            "created": row["created"],
+            "updated": row["updated"],
+            "result": json.loads(row["result"]) if row["result"] else None,
+            "delegated_v3": _read_web_gpt_delegated(del_dir, kf_id),
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        return {"ok": True, "text": text, "log_path": f"{db_path}#{web_id}", "truncated": False, "size": len(text.encode("utf-8"))}
+    except (sqlite3.Error, ValueError) as err:
+        return {"ok": False, "error": str(err), "text": "", "log_path": db_path}
+    finally:
+        con.close()
+
+
 def _enrich_meta(meta: dict[str, Any]) -> dict[str, Any]:
     out = dict(meta)
     now = time.time()
@@ -1804,26 +2287,26 @@ def _enrich_meta(meta: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_runs(runs_root: str, limit: int = 50) -> list[dict[str, Any]]:
-    if not os.path.isdir(runs_root):
-        return []
     items: list[dict[str, Any]] = []
-    try:
-        names = os.listdir(runs_root)
-    except OSError:
-        return []
-    for name in names:
-        if not _validate_run_id(name):
-            continue
-        mpath = os.path.join(runs_root, name, "meta.json")
-        if not os.path.isfile(mpath):
-            continue
+    if os.path.isdir(runs_root):
         try:
-            with open(mpath, encoding="utf-8") as f:
-                raw = json.load(f)
-            if isinstance(raw, dict):
-                items.append(_enrich_meta(raw))
-        except (OSError, ValueError):
-            continue
+            names = os.listdir(runs_root)
+        except OSError:
+            names = []
+        for name in names:
+            if not _validate_run_id(name):
+                continue
+            mpath = os.path.join(runs_root, name, "meta.json")
+            if not os.path.isfile(mpath):
+                continue
+            try:
+                with open(mpath, encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    items.append(_enrich_meta(raw))
+            except (OSError, ValueError):
+                continue
+    items.extend(list_web_gpt_runs(limit=max(1, limit)))
     items.sort(key=lambda m: (0 if m.get("active") else 1, -float(m.get("started_at") or 0)))
     return items[: max(1, limit)]
 
@@ -1838,6 +2321,10 @@ def read_run(
 ) -> Optional[dict[str, Any]]:
     if not _validate_run_id(run_id):
         return None
+    if run_id.startswith(WEB_GPT_PREFIX):
+        return read_web_gpt_run(
+            run_id, after_seq=after_seq, max_events=max_events, include_answer=include_answer
+        )
     rdir = os.path.join(runs_root, run_id)
     mpath = os.path.join(rdir, "meta.json")
     epath = os.path.join(rdir, "events.jsonl")
@@ -1895,6 +2382,8 @@ def read_run(
 
 
 def read_raw_log(runs_root: str, run_id: str, tail_bytes: int = 65536) -> dict[str, Any]:
+    if run_id.startswith(WEB_GPT_PREFIX):
+        return read_web_gpt_raw_log(run_id)
     data = read_run(runs_root, run_id, after_seq=10**9, max_events=0)
     if not data:
         return {"ok": False, "error": "找不到该运行记录", "text": "", "log_path": ""}
@@ -1933,6 +2422,8 @@ def read_raw_log(runs_root: str, run_id: str, tail_bytes: int = 65536) -> dict[s
 def request_cancel(runs_root: str, run_id: str, *, by: str = "ui", force_kill: bool = True) -> dict[str, Any]:
     if not _validate_run_id(run_id):
         return {"ok": False, "error": "无效的 run_id"}
+    if run_id.startswith(WEB_GPT_PREFIX):
+        return {"ok": False, "error": "网页版 GPT 任务由知识工厂四端互通只读监控，请在四端互通或 Edge 中操作"}
     rdir = os.path.join(runs_root, run_id)
     mpath = os.path.join(rdir, "meta.json")
     if not os.path.isfile(mpath):
@@ -1976,6 +2467,8 @@ def request_cancel(runs_root: str, run_id: str, *, by: str = "ui", force_kill: b
 def delete_run(runs_root: str, run_id: str) -> dict[str, Any]:
     if not _validate_run_id(run_id):
         return {"ok": False, "error": "无效的 run_id"}
+    if run_id.startswith(WEB_GPT_PREFIX):
+        return {"ok": False, "error": "网页版 GPT 记录来自知识工厂数据库（只读），不支持从监控器删除"}
     rdir = os.path.join(runs_root, run_id)
     mpath = os.path.join(rdir, "meta.json")
     if not os.path.isdir(rdir):
@@ -1995,6 +2488,8 @@ def delete_run(runs_root: str, run_id: str) -> dict[str, Any]:
 def clear_finished_runs(runs_root: str) -> dict[str, Any]:
     removed = 0
     for item in list_runs(runs_root, limit=500):
+        if item.get("read_only_external"):
+            continue
         if not item.get("active"):
             res = delete_run(runs_root, item["run_id"])
             if res.get("ok"):

@@ -1,6 +1,6 @@
 {
   "name": "agent-cast-suite",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "upstream": "https://github.com/KKKKhazix/khazix-skills",
   "includes": [
     "payload/agent-cast",
@@ -14,8 +14,8 @@
     "payload/agent-cast/agent-cast.ico": "85e41104e0321bfab65a4fc8e276070b04617b938236cb06ac451216bda2eff8",
     "payload/agent-cast/agents.json": "eaf8f383efb05c6a7d1ef0113633864cb0f58616c6f245565b7b1f8ddc3e697c",
     "payload/agent-cast/cast.py": "7cf219911651db7d499d905a113a734e7b487e580d0ce9bc7db5c9e656e11ddc",
-    "payload/agent-cast/cast_monitor.py": "ad749dd94f1311eeab1a2236db6f740b14938fd5e085c0f38f1fe2f068a763c8",
-    "payload/agent-cast/cast_web.py": "edbe2fb0c552d69d9ae3e7d3cd1ff10d9e244b35665d7f4dbf32b146df6db5fc",
+    "payload/agent-cast/cast_monitor.py": "d1b4a4f7a1ae4c31766173581d309afbd207bca01a45d842d63472211cd4bcc2",
+    "payload/agent-cast/cast_web.py": "62b4a22733734bdde0653b2422cbac7d581f21ddbfd4426ab9251e1f6a96dcf8",
     "payload/agent-cast/deploy/tencent-cloud/deploy.sh": "1332f5c87d8e5593715b4ae7024a867ac40f05c87653ef3e56fc5228e3d2a84d",
     "payload/agent-cast/deploy/tencent-cloud/nginx-agent-cast.conf.tpl": "b07814f38f2dad0efbf27346be7439d77c128c54c87aaa99d2b3123533f2224e",
     "payload/agent-cast/deploy/tencent-cloud/README.md": "0bd92b49072018de6a6cb9caf39089e5d056a204b7d7894c1cae68484ae9fb64",
@@ -37,7 +37,7 @@
     "payload/agent-cast-monitor/rules/AGENTS.md": "47e07d6a1ad60476694e1e3ef56843edb646df9b1ee40fab669940f5f8f21e86",
     "payload/agent-cast-monitor/scripts/build-ui.mjs": "e9723f5134c0679fadd1b523abae28ae465016b7d9cbc6ead8e861a2a8d2f1a6",
     "payload/agent-cast-monitor/server/dashboard.html": "26206ad7719104dfddf22ff5a46ac6e9fe58ea37c091ff7b56935ab1a2f9ba19",
-    "payload/agent-cast-monitor/server/mcp-server.mjs": "71c489afff936b63297459514bcd878a7fbc92be1c4e7f10539929c12a0fa896",
+    "payload/agent-cast-monitor/server/mcp-server.mjs": "efd40730ac102fd6ea78805525b42307b0fbb07238b5ad49f54aa0ccbd36cf10",
     "payload/agent-cast-monitor/skills/agent-cast-monitor/SKILL.md": "298512759e832743a33be80bbb6dcbeaeaefed65eea8ae113604721faeb21ba9",
     "payload/agent-cast-monitor/ui/index.html": "527823979be2352acca8f81b368433cda854c6af1376804badad19c439aca86b",
     "payload/agent-cast-monitor/ui/main.js": "ff8b23834b749f6722f72b746844cd6ee0e166921a6cb3cc32948edfedded2ba",

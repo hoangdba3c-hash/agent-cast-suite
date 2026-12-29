@@ -87,6 +87,33 @@ def _read_config_members(config_file: str) -> list[dict[str, Any]]:
                     "why": t.get("why") or "",
                 }
             )
+        wg = cast_monitor.get_web_gpt_bridge_info()
+        if wg:
+            out.append(
+                {
+                    "id": "web-gpt",
+                    "short": "网页版 GPT",
+                    "label": "网页版 GPT (四端互通)",
+                    "kind": "web-gpt",
+                    "model": "ChatGPT Web (Edge 套餐)",
+                    "effort": "",
+                    "detected_model": "ChatGPT Web (Edge 套餐)",
+                    "detected_effort": "",
+                    "cached_models": ["ChatGPT Web (Edge 套餐)"],
+                    "cached_model_items": [{"id": "ChatGPT Web (Edge 套餐)", "label": "ChatGPT Web (已配对 Edge 网页套餐)"}],
+                    "cached_efforts": [],
+                    "cache_updated_at": wg.get("heartbeat"),
+                    "answers": True if wg.get("online") else False,
+                    "writes": False,
+                    "why": (
+                        f"Edge 桥接在线 · 已收录 {wg.get('total_jobs', 0)} 条四端互通记录"
+                        if wg.get("online")
+                        else f"Edge 桥接未在线 · 已收录 {wg.get('total_jobs', 0)} 条历史记录（请保持配对 Edge 打开）"
+                    ),
+                    "read_only": True,
+                    "bridge_online": wg.get("online"),
+                }
+            )
         return out
     except (OSError, ValueError):
         return []
